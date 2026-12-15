@@ -55,13 +55,15 @@ function Install-Claude {
     Copy-Item -Path $src -Destination $cmdDest -Force
     Write-Host "  [OK] Installed to $cmdDest"
 
-    # skills/ → discovery via superpowers Skill tool
+    # skills/ → Claude Code requires the exact name SKILL.md
     $skillDestDir = Join-Path $base "skills\$SkillName"
     New-Item -ItemType Directory -Path $skillDestDir -Force | Out-Null
-    Copy-Item -Path $src -Destination (Join-Path $skillDestDir 'skill.md') -Force
-    Write-Host "  [OK] Installed to $skillDestDir\skill.md"
+    # remove first so case-insensitive filesystems take the new casing
+    Remove-Item -Path (Join-Path $skillDestDir 'skill.md') -Force -ErrorAction SilentlyContinue
+    Copy-Item -Path $src -Destination (Join-Path $skillDestDir 'SKILL.md') -Force
+    Write-Host "  [OK] Installed to $skillDestDir\SKILL.md"
 
-    # copy any bundled resources (e.g. scripts/) alongside skill.md
+    # copy any bundled resources (e.g. references/, scripts/) alongside SKILL.md
     Get-ChildItem -Path $skillDir -Exclude 'skill.md' | ForEach-Object {
         Copy-Item -Path $_.FullName -Destination $skillDestDir -Recurse -Force
     }

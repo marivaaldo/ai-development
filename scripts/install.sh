@@ -66,16 +66,18 @@ install_claude() {
   mkdir -p "$(dirname "$cmd_dest")"
   cp "$skill_src" "$cmd_dest"
 
-  # skills/ → discovery via superpowers Skill tool
+  # skills/ → Claude Code requires the exact name SKILL.md
   skill_dest_dir="$base/skills/$skill_name"
   mkdir -p "$skill_dest_dir"
-  cp "$skill_src" "$skill_dest_dir/skill.md"
+  # remove first so case-insensitive filesystems take the new casing
+  rm -f "$skill_dest_dir/skill.md"
+  cp "$skill_src" "$skill_dest_dir/SKILL.md"
 
-  # copy any bundled resources (e.g. scripts/) alongside skill.md
+  # copy any bundled resources (e.g. references/, scripts/) alongside SKILL.md
   find "$skill_dir" -mindepth 1 -maxdepth 1 ! -name 'skill.md' -exec cp -r {} "$skill_dest_dir/" \;
 
   echo "  ✓ Installed to $cmd_dest" >&2
-  echo "  ✓ Installed to $skill_dest_dir/skill.md" >&2
+  echo "  ✓ Installed to $skill_dest_dir/SKILL.md" >&2
 }
 
 install_gemini() {
