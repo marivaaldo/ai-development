@@ -56,6 +56,8 @@ All available skills in this kit, organized by category.
 | `/eng-guide` | Choose the right engineering practice skill for your current problem |
 | `/eng-security-review` | Review code for OWASP ASVS security risks — injection, auth, secrets, PII |
 | `/eng-code-quality-review` | Review existing code for structure or readability, one lens per run |
+| `/eng-refactoring` | Restructure existing code without changing its behaviour |
+| `/eng-code-writing` | Add or change code by reusing what exists and staying within the request |
 | `/eng-lgpd` | Ensure LGPD compliance — legal basis, retention, anonymization, data subject rights |
 | `/eng-api-design` | Design REST APIs with correct versioning, contracts, pagination, and status codes |
 | `/eng-db-migration` | Review database migrations for safety — breaking changes, locks, and zero-downtime risks |
