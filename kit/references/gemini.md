@@ -19,3 +19,30 @@ Place skill content where `GEMINI.md` can reference it.
 
 - Gemini CLI loads skill metadata at session start
 - Full skill content is activated on demand via `activate_skill`
+
+## Delegation (`model-delegate`)
+
+Worker: no subagent channel is assumed. Use `channel: headless` with the Gemini CLI in non-interactive mode and a cheaper model; verify flags and model names for your installed version.
+
+### Enforcement hook
+
+The guard is `scripts/delegate-guard.sh`, installed next to `skill.md`. Hook registration is manual: the installer never edits harness settings.
+
+Add to `~/.gemini/settings.json` (global) or `.gemini/settings.json` (project):
+
+```json
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "read_file|run_shell_command",
+        "hooks": [
+          { "name": "model-delegate-guard", "type": "command", "command": "$HOME/.gemini/skills/model-delegate/scripts/delegate-guard.sh" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Per the Gemini CLI hooks reference, exit code 2 blocks the tool and stderr is sent to the agent as the reason. Hook field names have changed between releases: **verify this snippet against the docs for your installed version** before relying on it.

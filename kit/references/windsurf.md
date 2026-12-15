@@ -59,3 +59,28 @@ Windsurf uses **workflows** instead of slash commands. Place workflow files at:
 ## Notes
 
 - Skill content is provider-agnostic; no changes to `skill.md` are needed
+
+## Delegation (`model-delegate`)
+
+Worker: no subagent or headless channel is assumed, so `channel: none` is the default and the skill falls back to targeted reads. Configure `headless` only if you have a CLI that can run a cheaper model. The same applies to Devin for Terminal's desktop Cascade, which uses the same hook schema.
+
+### Enforcement hook
+
+The guard is `scripts/delegate-guard.sh`, installed next to `skill.md`. Hook registration is manual: the installer never edits harness settings.
+
+Windsurf hooks are keyed by event name; exit code 2 from a `pre_*` hook blocks the action. Add to your Windsurf hooks file (user-level and workspace-level locations are both supported; **confirm the exact path in the Windsurf hooks docs**):
+
+```json
+{
+  "hooks": {
+    "pre_read_code": [
+      { "command": "$HOME/.codeium/windsurf/skills/model-delegate/scripts/delegate-guard.sh" }
+    ],
+    "pre_run_command": [
+      { "command": "$HOME/.codeium/windsurf/skills/model-delegate/scripts/delegate-guard.sh" }
+    ]
+  }
+}
+```
+
+The guard looks for `tool_info.file_path` and `tool_info.command_line`. Those key names were not confirmed against the official stdin schema: **log one real hook payload and check them** before trusting the guard. Hooks do not run while a workspace is in Restricted Mode.

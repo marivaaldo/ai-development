@@ -99,6 +99,15 @@ All available skills in this kit, organized by category.
 
 ---
 
+## Token Efficiency
+> Worker model and channel are configured per provider via the `Delegation settings` fragment
+
+| Skill | Description |
+|---|---|
+| `/model-delegate` | Delegate bulk file reads and boilerplate generation to a cheaper worker model |
+
+---
+
 ## Project Management
 
 | Skill | Description |
@@ -129,6 +138,7 @@ All available skills in this kit, organized by category.
 - **Service contracts?** → `/eng-contract-testing`
 - **Writing an alert runbook?** → `/eng-runbook`
 - **Creating a GitHub/GitLab issue for an AI agent?** → `/issue-writer`
+- **Large files or many files to read, or boilerplate to generate?** → `/model-delegate`
 - **LLM prompt?** → `/ai-prompt-design`
 - **LLM quality / evals?** → `/ai-evaluation`
 - **LLM API integration?** → `/ai-llm-integration`
