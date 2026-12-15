@@ -1,11 +1,12 @@
 
 ## Delegation settings
 
-Use the `model-delegate` skill to keep the main context small. **Edit the values below** to match what your account and CLI version offer; they are placeholders, not verified defaults.
+Use the `model-delegate` skill to keep the main context small. Edit the values below to change the worker.
 
-- `worker_model`: `<cheapest fast model you have access to>`
-- `channel`: `headless` (run the Codex/Copilot CLI non-interactively with the worker model and capture stdout). Use `subagent` if your setup supports per-agent models, or `none` to disable delegation.
-- `headless_command`: `<working command for your installed version, prompt passed via stdin or file>`
+- `worker_model`: `gpt-5.1-codex-mini` (list the models your account offers with `codex debug models`)
+- `channel`: `headless` (run `codex exec` non-interactively with the worker model and capture stdout)
+- `headless_command` (reads): `codex exec --sandbox read-only -m gpt-5.1-codex-mini - < "$PROMPT_FILE"`
+- `headless_command` (writes, limited to the workspace): `codex exec --sandbox workspace-write -m gpt-5.1-codex-mini - < "$PROMPT_FILE"`
 
 Rules:
 

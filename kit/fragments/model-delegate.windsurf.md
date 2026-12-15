@@ -1,14 +1,15 @@
 
 ## Delegation settings
 
-Use the `model-delegate` skill to keep the main context small. **Edit the values below.** No subagent or headless channel is assumed for Windsurf, so delegation is off until you configure one.
+Use the `model-delegate` skill to keep the main context small. Edit the values below to change the worker.
 
-- `worker_model`: `<none>`
-- `channel`: `none` (fallback: search first, then read only the relevant line ranges). Set `headless` and fill in `headless_command` if you have a CLI that can run a cheaper model non-interactively.
-- `headless_command`: `<unset>`
+Windsurf has no per-call worker model and no headless CLI, so there is no separate worker to call. The skill runs its fallback (search first, then read only the relevant line ranges), and the worker model applies when you pick it in the Cascade model selector.
+
+- `worker_model`: `SWE-1.5` (fast in-house model; select it in Cascade for read-heavy sessions)
+- `channel`: `none`
 
 Rules:
 
-- Before reading a file over ~350 lines, read only the relevant line ranges instead of the whole file. If a worker channel is configured, delegate the read to it.
+- Before reading a file over ~350 lines, read only the relevant line ranges instead of the whole file.
 - Never delegate files you are about to edit, secrets, or work that needs architectural or security judgment.
-- Verify delegated line numbers, values, and generated code before relying on them. Run tests and lint on generated files.
+- Verify line numbers, values, and generated code before relying on them. Run tests and lint on generated files.

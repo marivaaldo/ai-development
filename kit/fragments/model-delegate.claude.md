@@ -5,6 +5,7 @@ Use the `model-delegate` skill to keep the main context small. Edit the values b
 
 - `worker_model`: `haiku`
 - `channel`: `subagent` (spawn a subagent with its model set to the worker model; prefer a read-only agent type for reads)
+- `headless_command` (fallback when subagents are unavailable): `claude -p --model haiku < "$PROMPT_FILE"`
 
 Rules:
 

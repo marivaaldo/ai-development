@@ -1,11 +1,11 @@
 
 ## Delegation settings
 
-Use the `model-delegate` skill to keep the main context small. **Edit the values below** to match what your account and CLI version offer; they are placeholders, not verified defaults.
+Use the `model-delegate` skill to keep the main context small. Edit the values below to change the worker.
 
-- `worker_model`: `<cheapest fast model you have access to, e.g. a "flash" tier>`
-- `channel`: `headless` (run the Gemini CLI non-interactively with the worker model and capture stdout). Set `none` if you do not want delegation.
-- `headless_command`: `<working command for your installed version, prompt passed via stdin or file>`
+- `worker_model`: `gemini-2.5-flash` (use `gemini-2.5-flash-lite` for the cheapest option on simple reads)
+- `channel`: `headless` (run the Gemini CLI non-interactively with the worker model and capture stdout)
+- `headless_command`: `gemini -m gemini-2.5-flash -p "Follow the instructions on stdin." < "$PROMPT_FILE"`
 
 Rules:
 
