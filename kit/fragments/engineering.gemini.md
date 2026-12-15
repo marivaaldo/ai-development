@@ -4,6 +4,7 @@ Use the engineering practice skills to guide implementation and review across an
 
 - `/eng-guide` — unsure which skill to use? Start here
 - `/eng-security-review` — injection, input validation, auth/authz, secrets (OWASP ASVS)
+- `/eng-code-quality-review` — structure or readability of existing code, read-only
 - `/eng-lgpd` — personal data, retention, anonymization, data subject rights (LGPD)
 - `/eng-api-design` — REST conventions: versioning, pagination, idempotency, status codes
 - `/eng-db-migration` — migration safety: breaking changes, locks, zero-downtime
