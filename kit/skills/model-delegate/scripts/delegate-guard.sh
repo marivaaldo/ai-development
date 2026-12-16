@@ -20,6 +20,11 @@
 # Input is read tolerantly: the file path, shell command, and range arguments
 # are looked up under the key names used by each supported harness.
 #
+# Calls made by a subagent (the hook input carries a non-empty agent_id, as in
+# Claude Code) are always allowed: the guard protects the main context, and the
+# worker must be able to read the files delegated to it. A headless worker has
+# no such marker, so launch it with MODEL_DELEGATE_GUARD=off.
+#
 # This is a token-saving heuristic, NOT a security control. It only inspects
 # plain `cat`-style commands and fails open on anything it cannot parse.
 # Requires jq or python3 to parse the hook input; allows (with a warning) if
@@ -45,11 +50,13 @@ INPUT="$(cat)"
 
 # ── input parsing ─────────────────────────────────────────────────────────────
 
-# extract <file|cmd|bounded>: print one normalized field from the hook JSON.
+# extract <agent|file|cmd|bounded>: print one normalized field from the hook JSON.
 extract() {
   kind="$1"
   if command -v jq >/dev/null 2>&1; then
     case "$kind" in
+      agent)
+        prog='if (.agent_id? // "") != "" then "1" else "0" end' ;;
       file)
         prog='[.tool_input.file_path?, .tool_input.absolute_path?, .tool_input.path?, .tool_info.file_path?]
               | map(select(type=="string")) | (.[0] // "")' ;;
@@ -80,7 +87,9 @@ def first(*vals):
         if isinstance(v, str):
             return v
     return ""
-if kind == "file":
+if kind == "agent":
+    print("1" if d.get("agent_id") else "0")
+elif kind == "file":
     print(first(ti.get("file_path"), ti.get("absolute_path"), ti.get("path"), tf.get("file_path")))
 elif kind == "cmd":
     print(first(ti.get("command"), ti.get("cmd"), tf.get("command_line")))
@@ -127,6 +136,9 @@ block() {
   printf '%s\n' "$msg" >&2
   exit 2
 }
+
+# Subagent (worker) calls are never blocked.
+[ "$(extract agent)" = "1" ] && exit 0
 
 FILE="$(extract file)"
 CMD="$(extract cmd)"

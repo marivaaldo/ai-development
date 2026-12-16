@@ -118,6 +118,7 @@ Use only when `channel: headless` is configured or no subagent is available. Run
 
 - **Pass the prompt through a file or stdin.** Never interpolate file contents or user text into a shell command string. Pass arguments as a list. This avoids injection and argument-size limits.
 - **Restrict the worker.** For reads, use the CLI's read-only or sandboxed mode. For writes, limit it to the target path(s).
+- **Turn the guard off for the worker.** A headless worker loads the same hooks and would be blocked from reading the files delegated to it. Launch it with `MODEL_DELEGATE_GUARD=off` in its environment.
 - **Bound it.** Set a timeout, and check the exit status before trusting the output.
 - **Verify the flags against your installed CLI version** before relying on them. Flags change between releases and are provider-specific, so this skill does not hardcode them. Put the working command in your `Delegation settings`.
 
@@ -142,6 +143,7 @@ What it does:
 
 - Checks direct file-read tool calls, and shell commands that are plain `cat`, `bat`, `less`, `more`, or `nl` (every file argument, not just the first).
 - Allows reads with an offset, limit, or line range (a limit above the threshold does not count as bounded), binary files, missing files, and anything it cannot parse.
+- Allows every call made by a subagent (hook input with `agent_id`), so a delegated worker can read in full. Headless workers need `MODEL_DELEGATE_GUARD=off`.
 - Allows compound commands (pipes, `&&`, `;`, redirections, command substitution). `cat big.log | grep ERROR` is not blocked.
 - Needs `jq` or `python3` to parse hook input. With neither, it allows everything and prints a warning.
 
