@@ -26,7 +26,7 @@ Worker: no subagent channel is assumed. Use `channel: headless` with the Gemini 
 
 ### Enforcement hook
 
-The guard is `scripts/delegate-guard.sh`, installed next to `skill.md`. Hook registration is manual: the installer never edits harness settings.
+The guard is `scripts/delegate-guard.sh`, installed next to `skill.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
 
 Add to `~/.gemini/settings.json` (global) or `.gemini/settings.json` (project):
 
@@ -46,3 +46,9 @@ Add to `~/.gemini/settings.json` (global) or `.gemini/settings.json` (project):
 ```
 
 Per the Gemini CLI hooks reference, exit code 2 blocks the tool and stderr is sent to the agent as the reason. Hook field names have changed between releases: **verify this snippet against the docs for your installed version** before relying on it.
+
+On Windows, keep the same structure and replace the `command` value with:
+
+```json
+"command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.gemini/skills/model-delegate/scripts/delegate-guard.ps1\""
+```

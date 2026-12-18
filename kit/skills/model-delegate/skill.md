@@ -118,7 +118,7 @@ Use only when `channel: headless` is configured or no subagent is available. Run
 
 - **Pass the prompt through a file or stdin.** Never interpolate file contents or user text into a shell command string. Pass arguments as a list. This avoids injection and argument-size limits.
 - **Restrict the worker.** For reads, use the CLI's read-only or sandboxed mode. For writes, limit it to the target path(s).
-- **Turn the guard off for the worker.** A headless worker loads the same hooks and would be blocked from reading the files delegated to it. Launch it with `MODEL_DELEGATE_GUARD=off` in its environment.
+- **Turn the guard off for the worker.** A headless worker loads the same hooks and would be blocked from reading the files delegated to it. Launch it with `MODEL_DELEGATE_GUARD=off` in its environment. The `VAR=value command < file` form in the fragments is POSIX; in PowerShell use `$env:MODEL_DELEGATE_GUARD = 'off'` and pipe the prompt with `Get-Content $PromptFile -Raw |`.
 - **Bound it.** Set a timeout, and check the exit status before trusting the output.
 - **Verify the flags against your installed CLI version** before relying on them. Flags change between releases and are provider-specific, so this skill does not hardcode them. Put the working command in your `Delegation settings`.
 
@@ -137,15 +137,15 @@ If the report is vague, contradictory, or cites lines that do not match, discard
 
 ## Enforcement hook (optional)
 
-`scripts/delegate-guard.sh` is a harness-neutral pre-tool hook. It blocks an **unbounded read of a large text file** (more than 350 lines or 40,000 bytes) and tells the agent to delegate the read or read a line range instead. One script serves every harness that can run a command before a tool call, receive the call as JSON on stdin, and treat exit code 2 (or a JSON deny) as "block". Only the registration differs: see the "Enforcement hook" section of your provider's file in `kit/references/`.
+`scripts/delegate-guard.sh` (Linux/macOS) and `scripts/delegate-guard.ps1` (Windows) are the same harness-neutral pre-tool hook. It blocks an **unbounded read of a large text file** (more than 350 lines or 40,000 bytes) and tells the agent to delegate the read or read a line range instead. The same script serves every harness that can run a command before a tool call, receive the call as JSON on stdin, and treat exit code 2 (or a JSON deny) as "block". Only the registration differs: see the "Enforcement hook" section of your provider's file in `kit/references/`.
 
 What it does:
 
-- Checks direct file-read tool calls, and shell commands that are plain `cat`, `bat`, `less`, `more`, or `nl` (every file argument, not just the first).
+- Checks direct file-read tool calls, and shell commands that are plain `cat`, `bat`, `less`, `more`, or `nl` (every file argument, not just the first). The PowerShell script also checks `Get-Content`, `gc`, and `type`.
 - Allows reads with an offset, limit, or line range (a limit above the threshold does not count as bounded), binary files, missing files, and anything it cannot parse.
 - Allows every call made by a subagent (hook input with `agent_id`), so a delegated worker can read in full. Headless workers need `MODEL_DELEGATE_GUARD=off`.
 - Allows compound commands (pipes, `&&`, `;`, redirections, command substitution). `cat big.log | grep ERROR` is not blocked.
-- Needs `jq` or `python3` to parse hook input. With neither, it allows everything and prints a warning.
+- The `.sh` script needs `jq` or `python3` to parse hook input. With neither, it allows everything and prints a warning. The `.ps1` script has no dependency.
 
 Tuning, via environment variables: `MODEL_DELEGATE_MIN_LINES` (default 350), `MODEL_DELEGATE_MIN_BYTES` (default 40000), `MODEL_DELEGATE_GUARD=off` to disable.
 
@@ -154,7 +154,8 @@ Limits to know about:
 - **It is a token-saving nudge, not a security control.** `sed`, `awk`, `grep`, scripts, and compound commands bypass it by design. Do not rely on it to keep files away from a model.
 - **It does not send anything anywhere.** It only blocks and explains. Delegation itself still follows the channel in `Delegation settings`.
 - **It can block a legitimate read.** If you must edit a large file, read the range you need; the block message says so. If the guard keeps getting in the way, raise the threshold or turn it off.
-- The script is POSIX `sh`. On Windows, run it under WSL or Git Bash; there is no PowerShell port yet.
+- The `.ps1` script runs on Windows PowerShell 5.1 and PowerShell 7+. Any change to one script must be applied to the other.
+- A quoted path in a shell command (`cat "big.log"`) is not inspected.
 
 ## Cost reality check
 

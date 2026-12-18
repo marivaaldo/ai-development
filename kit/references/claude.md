@@ -32,7 +32,7 @@ Worker: native subagents with per-agent model selection (`channel: subagent`, `w
 
 ### Enforcement hook
 
-The guard is `scripts/delegate-guard.sh`, installed next to `skill.md`. Hook registration is manual: the installer never edits harness settings.
+The guard is `scripts/delegate-guard.sh`, installed next to `skill.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
 
 Add to `~/.claude/settings.json` (global) or `.claude/settings.json` (project):
 
@@ -52,3 +52,22 @@ Add to `~/.claude/settings.json` (global) or `.claude/settings.json` (project):
 ```
 
 For a project install use `"$CLAUDE_PROJECT_DIR/.claude/skills/model-delegate/scripts/delegate-guard.sh"`. Exit code 2 blocks the call and sends stderr to the agent.
+
+On Windows, register the PowerShell script and add `PowerShell` to the matcher, so shell reads made with that tool are checked too:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.claude/skills/model-delegate/scripts/delegate-guard.ps1\"" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+For a project install use `"${CLAUDE_PROJECT_DIR}/.claude/skills/model-delegate/scripts/delegate-guard.ps1"` as the path.

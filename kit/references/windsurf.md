@@ -66,7 +66,7 @@ Worker: no subagent or headless channel is assumed, so `channel: none` is the de
 
 ### Enforcement hook
 
-The guard is `scripts/delegate-guard.sh`, installed next to `skill.md`. Hook registration is manual: the installer never edits harness settings.
+The guard is `scripts/delegate-guard.sh`, installed next to `skill.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
 
 Windsurf hooks are keyed by event name; exit code 2 from a `pre_*` hook blocks the action. Add to your Windsurf hooks file (user-level and workspace-level locations are both supported; **confirm the exact path in the Windsurf hooks docs**):
 
@@ -84,3 +84,9 @@ Windsurf hooks are keyed by event name; exit code 2 from a `pre_*` hook blocks t
 ```
 
 The guard looks for `tool_info.file_path` and `tool_info.command_line`. Those key names were not confirmed against the official stdin schema: **log one real hook payload and check them** before trusting the guard. Hooks do not run while a workspace is in Restricted Mode.
+
+On Windows, keep the same events and use the `powershell` key with the PowerShell script (**confirm the key name in the Windsurf hooks docs**):
+
+```json
+{ "powershell": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.codeium/windsurf/skills/model-delegate/scripts/delegate-guard.ps1\"" }
+```
