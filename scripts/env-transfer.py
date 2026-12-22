@@ -4,9 +4,11 @@ import json
 import os
 import platform
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from collections import namedtuple
 from datetime import datetime, timezone
@@ -174,6 +176,281 @@ def collect(env, categories, history):
     return items, left_out
 
 
+# --- secrets ---------------------------------------------------------------------------------
+
+MARKER = "<REDACTED>"
+Secret = namedtuple("Secret", "key start end")
+
+SECRET_NAME = re.compile(
+    r"token|secret|password|passwd|credential|auth(?!or(?!iz))|api[_-]?key|access[_-]?key|private[_-]?key|^key$|_key$",
+    re.IGNORECASE)
+# Keys that name how to authenticate, not the secret itself.
+NOT_A_VALUE = re.compile(r"(type|method|mode|provider|helper|url|file|path)$", re.IGNORECASE)
+REFERENCE = re.compile(r"\$\{[^}]*\}|\$\w+|%\w+%")
+# Each pattern marks the secret with its last group, or with the whole match.
+FORMATS = [re.compile(p, flags) for p, flags in (
+    (re.escape(MARKER), 0),
+    (r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|npm_[A-Za-z0-9]{30,}", 0),
+    (r"\bsk-[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[\w-]{30,}", 0),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0),
+    (r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}", 0),
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
+    (r"[a-z][a-z0-9+.-]*://[^\s/:@\"']*:([^\s/@\"']+)@", re.IGNORECASE),
+    (r"\bBearer\s+([\w.~+/=-]{16,})", 0),
+    (r"\b(?:password|pwd)=([^;\s\"'&\\]+)", re.IGNORECASE),
+)]
+JSON_TOKEN = re.compile(
+    r'(?P<skip>\s+|\ufeff|//[^\n]*|/\*.*?\*/)|(?P<string>"(?:\\.|[^"\\])*")|(?P<punct>[{}\[\]:,])'
+    r'|(?P<literal>true|false|null|-?\d[\d.eE+-]*)', re.DOTALL)
+
+
+def is_secret_name(name):
+    return bool(SECRET_NAME.search(name)) and not NOT_A_VALUE.search(name)
+
+
+def structure_of(arcname):
+    """The syntax whose key names are inspected, or None for free text."""
+    name = arcname.rsplit("/", 1)[-1]
+    if name == "keybindings.json" or arcname.startswith("vscode/snippets/"):
+        return None
+    if name.endswith(".json"):
+        return "json"
+    if name.endswith((".yaml", ".yml")) or name == "config.ts":
+        return "yaml"
+    if name.endswith(".toml") or name in (".gitconfig", ".npmrc") or arcname.endswith(".aws/config"):
+        return "ini"
+    return None
+
+
+def json_strings(text):
+    """Yields (key path, start, end) for every string value; accepts comments and trailing commas."""
+    tokens, position = [], 0
+    while position < len(text):
+        match = JSON_TOKEN.match(text, position)
+        if not match:
+            raise ValueError(f"invalid JSON at character {position}")
+        if match.lastgroup != "skip":
+            tokens.append((match.lastgroup, match.start(), match.end()))
+        position = match.end()
+    found, index = [], 0
+
+    def take():
+        nonlocal index
+        if index >= len(tokens):
+            raise ValueError("unexpected end of JSON")
+        kind, start, end = tokens[index]
+        index += 1
+        return kind, start, end
+
+    def value(path):
+        nonlocal index
+        kind, start, end = take()
+        if kind == "string":
+            found.append((path, start + 1, end - 1))
+        elif kind == "punct" and text[start] in "{[":
+            closing, position_in_list = "}" if text[start] == "{" else "]", 0
+            while True:
+                kind, start, end = take()
+                if kind == "punct" and text[start] == closing:
+                    return
+                if kind == "punct" and text[start] == ",":
+                    continue
+                if closing == "}":
+                    if kind != "string":
+                        raise ValueError(f"expected a key at character {start}")
+                    name = json.loads(text[start:end])
+                    _, colon, _ = take()
+                    if text[colon] != ":":
+                        raise ValueError(f"expected ':' at character {colon}")
+                    value(path + (name,))
+                else:
+                    index -= 1
+                    value(path + (position_in_list,))
+                    position_in_list += 1
+        elif kind != "literal":
+            raise ValueError(f"unexpected character {start}")
+
+    value(())
+    if index != len(tokens):
+        raise ValueError("data after the JSON value")
+    return found
+
+
+def in_secret_block(path):
+    """True under an MCP server's env or headers."""
+    for position, part in enumerate(path):
+        if part in ("mcpServers", "mcp_servers"):
+            return any(p in ("env", "headers") for p in path[position + 1:])
+    return False
+
+
+def json_secrets(text):
+    spans, containers = [], []
+    previous = {}
+    for path, start, end in json_strings(text):
+        value = text[start:end]
+        key = ".".join(str(p) for p in path)
+        containers.append((key, start, end))
+        names = [p for p in path if isinstance(p, str)]
+        flag = None
+        if path and isinstance(path[-1], int):
+            flag = previous.get(path[:-1])
+            previous[path[:-1]] = value
+        if not value or REFERENCE.fullmatch(value):
+            continue
+        inline = re.match(r"(--?[\w-]+)=", value)
+        if (names and is_secret_name(names[-1])) or in_secret_block(path) or (
+                flag and flag.startswith("-") and "=" not in flag and is_secret_name(flag)):
+            spans.append((key, start, end))
+        elif inline and is_secret_name(inline.group(1)):
+            spans.append((key, start + inline.end(), end))
+    return spans, containers
+
+
+def line_secrets(text, syntax):
+    separator = ":" if syntax == "yaml" else "="
+    assignment = re.compile(r"^(\s*(?:-\s+)?)([^\s#;\[" + separator + r"][^" + separator + r"]*?)\s*"
+                            + separator + r"\s*(.*?),?\s*$")
+    spans, containers, section, stack, offset = [], [], "", [], 0
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        header = re.match(r"^\s*\[+(.*?)\]+\s*$", content)
+        match = assignment.match(content)
+        if syntax == "ini" and header:
+            section = header.group(1)
+        elif match:
+            indent, name = len(match.group(1)), match.group(2).strip("\"'")
+            if syntax == "yaml":
+                while stack and stack[-1][0] >= indent:
+                    stack.pop()
+                parents = [s[1] for s in stack]
+                stack.append((indent, name))
+            else:
+                parents = section.split(".") if section else []
+            key = ".".join(parents + [name])
+            start, end = offset + match.start(3), offset + match.end(3)
+            value = text[start:end]
+            if value[:1] == "{" and name in ("env", "headers"):
+                for inner in re.finditer(r"([\w.-]+|\"[^\"]*\")\s*[=:]\s*([\"'])(.*?)\2", value):
+                    spans.append((f"{key}.{inner.group(1)}", start + inner.start(3), start + inner.end(3)))
+            else:
+                if len(value) > 1 and value[0] in "\"'" and value[-1] == value[0]:
+                    start, end, value = start + 1, end - 1, value[1:-1]
+                containers.append((key, start, end))
+                block = any(p in ("env", "headers") for p in parents) and any("mcp" in p.lower() for p in parents)
+                if value and not REFERENCE.fullmatch(value) and value not in ("true", "false") \
+                        and (is_secret_name(name) or block):
+                    spans.append((key, start, end))
+        offset += len(line)
+    return spans, containers
+
+
+def find_secrets(text, arcname):
+    syntax = structure_of(arcname)
+    spans, containers = [], []
+    if syntax == "json":
+        spans, containers = json_secrets(text)
+    elif syntax:
+        spans, containers = line_secrets(text, syntax)
+    for pattern in FORMATS:
+        for match in pattern.finditer(text):
+            group = pattern.groups
+            start, end = match.span(group)
+            key = next((k for k, s, e in containers if s <= start and end <= e),
+                       f"line {text.count(chr(10), 0, start) + 1}")
+            spans.append((key, start, end))
+    secrets, seen, last_end = [], {}, -1
+    for key, start, end in sorted(spans, key=lambda s: (s[1], -s[2])):
+        if start < last_end:
+            continue
+        seen[key] = seen.get(key, 0) + 1
+        secrets.append(Secret(key if seen[key] == 1 else f"{key}#{seen[key]}", start, end))
+        last_end = end
+    return secrets
+
+
+def replace_spans(text, replacements):
+    for start, end, new in sorted(replacements, reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def redact(text, secrets):
+    return replace_spans(text, [(s.start, s.end, MARKER) for s in secrets])
+
+
+def restore_secrets(new, existing, arcname):
+    """Puts back, where the package has the marker, the value the destination already holds."""
+    try:
+        real = {s.key: existing[s.start:s.end] for s in find_secrets(existing, arcname)}
+    except ValueError:
+        return new
+    changes = [(s.start, s.end, real[s.key]) for s in find_secrets(new, arcname)
+               if new[s.start:s.end] == MARKER and s.key in real and MARKER not in real[s.key]]
+    return replace_spans(new, changes)
+
+
+def redact_bytes(data, arcname):
+    """Returns (clean data, keys redacted). Raises ValueError for a configuration that cannot be scanned."""
+    encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
+    structured = structure_of(arcname) is not None
+    try:
+        if structured and encoding != "utf-8":
+            raise ValueError("not UTF-8")
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        if structured:
+            raise ValueError("not UTF-8")
+        encoding = "latin-1"
+        text = data.decode(encoding)
+    secrets = [s for s in find_secrets(text, arcname) if text[s.start:s.end] != MARKER]
+    if not secrets:
+        return data, []
+    return redact(text, secrets).encode(encoding), [s.key for s in secrets]
+
+
+def redact_sqlite(path):
+    """Redacts every text value of a database copy and drops the deleted data it still holds."""
+    keys = []
+    connection = sqlite3.connect(path)
+    try:
+        tables = connection.execute("select name from sqlite_master where type = 'table'").fetchall()
+        for (table,) in tables:
+            columns = [c[1] for c in connection.execute(f'pragma table_info("{table}")')]
+            for column in columns:
+                query = f'select distinct "{column}" from "{table}" where typeof("{column}") = \'text\''
+                for (value,) in connection.execute(query).fetchall():
+                    secrets = find_secrets(value, "database")
+                    secrets = [s for s in secrets if value[s.start:s.end] != MARKER]
+                    if secrets:
+                        connection.execute(f'update "{table}" set "{column}" = ? where "{column}" = ?',
+                                           (redact(value, secrets), value))
+                        keys.append(f"{table}.{column}")
+        connection.commit()
+        connection.execute("vacuum")
+    finally:
+        connection.close()
+    return keys
+
+
+def read_item(item):
+    """Returns (clean data, keys redacted) for a file about to be packed."""
+    if not item.arcname.endswith(".sqlite"):
+        return redact_bytes(item.path.read_bytes(), item.arcname)
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder) / "copy.sqlite"
+        source, target = sqlite3.connect(item.path), sqlite3.connect(copy)
+        try:
+            source.backup(target)
+        finally:
+            source.close()
+            target.close()
+        keys = redact_sqlite(copy)
+        return copy.read_bytes(), keys
+
+
+# --- pack ------------------------------------------------------------------------------------
+
 def pack(env, categories, history, output, run=subprocess.run):
     report = Report()
     items, report.left_out = collect(env, categories, history)
@@ -188,11 +465,13 @@ def pack(env, categories, history, output, run=subprocess.run):
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         for item in items:
             try:
-                data = item.path.read_bytes()
-            except OSError as error:
+                data, keys = read_item(item)
+            except (OSError, ValueError, sqlite3.Error) as error:
                 report.errors.append(f"{item.path}: {error}")
                 continue
             archive.writestr(item.arcname, data)
             report.files.append(item.arcname)
+            report.redactions.extend((item.arcname, key) for key in keys)
+        manifest["redactions"] = [{"file": f, "key": k} for f, k in report.redactions]
         archive.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
     return report

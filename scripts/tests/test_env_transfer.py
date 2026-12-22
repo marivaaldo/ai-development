@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -90,6 +91,80 @@ class Pack(Base):
         self.assertEqual(len(report.errors), 1)
         self.assertIn("CLAUDE.md", report.errors[0])
         self.assertIn("home/.claude/projects/p/memory/MEMORY.md", self.entries(out))
+
+
+class Secrets(Base):
+    # Built at run time so that this file holds nothing that looks like a real token.
+    GH = "ghp_" + "A1b2C3d4E5" * 4
+    ANT = "sk-" + "ant-" + "abcdefghij" * 3
+    AWS = "AKIA" + "ABCDEFGHIJKLMNOP"
+
+    def test_planted_secrets_never_reach_the_zip(self):
+        planted = ["plant-env", "plant-header", "plant-flag", "plant-next", "plant-dbpass", "plant-npm",
+                   "plant-git", "plant-toml", "plant-yaml", "PLANTKEYBODY", self.GH, self.ANT, self.AWS]
+        servers = {"a": {"env": {"ANY": "plant-env"}, "headers": {"X": "plant-header"},
+                         "args": ["--api-key=plant-flag", "--token", "plant-next",
+                                  "postgres://user:plant-dbpass@host/db"]}}
+        env = self.make_home({
+            ".claude/settings.json": json.dumps({"mcpServers": servers}),
+            ".claude/projects/p/memory/m.md":
+                f"{self.GH} and {self.ANT}\n{self.AWS}\n-----BEGIN RSA PRIVATE KEY-----\n"
+                "PLANTKEYBODY\n-----END RSA PRIVATE KEY-----\n",
+            ".codex/config.toml": '[mcp_servers.x]\nenv = { A = "plant-toml" }\n',
+            ".continue/config.yaml": "models:\n  - name: m\n    apiKey: plant-yaml\n",
+            ".npmrc": "//registry.npmjs.org/:_authToken=plant-npm\n",
+            ".gitconfig": '[url "https://me:plant-git@github.com/"]\n\tinsteadOf = gh:\n',
+        })
+        database = env.home / ".codex" / "memories_1.sqlite"
+        connection = sqlite3.connect(database)
+        connection.execute("create table t (note text)")
+        connection.execute("insert into t values (?)", (self.GH,))
+        connection.execute("insert into t values (?)", (self.ANT,))
+        connection.execute("delete from t where note = ?", (self.ANT,))
+        connection.commit()
+        connection.close()
+
+        out = self.tmp / "a.zip"
+        report = m.pack(env, list(m.CATEGORIES), False, out)
+        self.assertEqual(report.errors, [])
+        for name, data in self.entries(out).items():
+            for secret in planted:
+                self.assertNotIn(secret.encode(), data, f"{secret} in {name}")
+        files = {r["file"] for r in self.manifest(out)["redactions"]}
+        self.assertTrue({"home/.claude/settings.json", "home/.npmrc", "home/.gitconfig",
+                         "home/.codex/memories_1.sqlite"} <= files, files)
+
+    def test_harmless_values_survive(self):
+        settings = '{\n  // note\n  "author": "me", "maxTokens": 100, "selectedAuthType": "oauth",\n' \
+                   '  "apiKey": "${API_KEY}",\n}\n'
+        env = self.make_home({
+            ".claude/settings.json": settings,
+            ".config/Code/User/keybindings.json": '[{"key": "ctrl+s", "command": "x"}]',
+        })
+        out = self.tmp / "a.zip"
+        report = m.pack(env, ["claude", "dev"], False, out)
+        entries = self.entries(out)
+        self.assertEqual(entries["home/.claude/settings.json"].decode(), settings)
+        self.assertIn(b'"ctrl+s"', entries["vscode/keybindings.json"])
+        self.assertEqual(report.redactions, [])
+
+    def test_unscannable_config_is_left_out(self):
+        env = self.make_home({
+            ".claude/settings.json": '{"apiKey": "plant-broken"',
+            ".npmrc": "_authToken=plant-wide".encode("utf-16"),
+        })
+        out = self.tmp / "a.zip"
+        report = m.pack(env, ["claude", "dev"], False, out)
+        self.assertEqual(set(self.entries(out)), {"manifest.json"})
+        self.assertEqual(len(report.errors), 2)
+
+    def test_restore_secrets_keeps_destination_value(self):
+        name = "home/.claude/settings.json"
+        package = '{"mcpServers": {"a": {"env": {"TOKEN": "<REDACTED>"}, "args": ["p://u:<REDACTED>@h"]}}}'
+        existing = '{"mcpServers": {"a": {"env": {"TOKEN": "real"}, "args": ["p://u:pw@h"]}}}'
+        self.assertEqual(m.restore_secrets(package, existing, name),
+                         '{"mcpServers": {"a": {"env": {"TOKEN": "real"}, "args": ["p://u:pw@h"]}}}')
+        self.assertEqual(m.restore_secrets(package, "{}", name), package)
 
 
 if __name__ == "__main__":
