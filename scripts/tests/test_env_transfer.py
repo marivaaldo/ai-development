@@ -371,5 +371,55 @@ class Restore(Base):
                          [("C:/Users/ann/git", "/home/bo/dev"), (self.OLD, str(env.home))])
 
 
+class Reinstall(Base):
+    MANIFEST = {
+        "plugins": {"claude": {"marketplaces": {"mk": "o/r"}, "plugins": ["p@mk"]}, "codex": ["t@m"]},
+        "skills": [{"name": "third", "sourceUrl": "https://h/r.git"}],
+        "links": {"home/.claude/skills/third": "home/.agents/skills/third"},
+        "vscodeExtensions": ["a.b"],
+    }
+
+    def reinstall(self, env, manifest=None, install=True, found=True):
+        run = mock.Mock(return_value=mock.Mock(returncode=0, stderr=""))
+        done, manual = m.reinstall(env, manifest or self.MANIFEST, list(m.CATEGORIES), install, run=run,
+                                   which=lambda name: name if found else None)
+        return run, done, manual
+
+    def test_runs_install_commands(self):
+        run, done, manual = self.reinstall(self.make_home({}))
+        commands = [c.args[0] for c in run.call_args_list]
+        self.assertEqual(commands, [
+            ["claude", "plugin", "marketplace", "add", "o/r"],
+            ["claude", "plugin", "install", "p@mk"],
+            ["npx", "--yes", "skills", "add", "https://h/r.git", "--skill", "third", "-g", "-y"],
+            ["code", "--install-extension", "a.b"]])
+        self.assertTrue(any("t@m" in item for item in manual))
+
+    def test_no_install_or_missing_program_prints_commands(self):
+        for install, found in ((False, True), (True, False)):
+            run, done, manual = self.reinstall(self.make_home({}), install=install, found=found)
+            run.assert_not_called()
+            self.assertIn("claude plugin install p@mk", manual)
+
+    def test_unsafe_names_are_refused(self):
+        manifest = {"vscodeExtensions": ["a.b & calc", "--force"],
+                    "links": {"home/.claude/skills/..": "home/.agents/skills/x",
+                              "home/x": "home/.agents/skills/x"}}
+        env = self.make_home({".agents/skills/x/SKILL.md": "x"})
+        run, done, manual = self.reinstall(env, manifest)
+        run.assert_not_called()
+        self.assertEqual(len([item for item in manual if "refused" in item]), 4)
+
+    def test_link_is_created_and_falls_back_to_copy(self):
+        manifest = {"links": self.MANIFEST["links"]}
+        for name, failure in (("linked", None), ("copied", OSError("no links"))):
+            env = self.make_home({".agents/skills/third/SKILL.md": "s"}, name=name)
+            with mock.patch.object(m, "make_link", side_effect=failure or m.make_link):
+                self.reinstall(env, manifest)
+            skill = env.home / ".claude" / "skills" / "third"
+            self.assertEqual((skill / "SKILL.md").read_text(), "s")
+            self.assertEqual(m.is_dir_link(skill), failure is None)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -857,3 +857,93 @@ def apply_restore(env, actions, backup_dir):
             continue
         report.files.append(action.arcname)
     return report
+
+
+# --- reinstall -------------------------------------------------------------------------------
+
+# Package values go into commands, and on Windows some of those programs are batch files.
+SAFE_VALUE = re.compile(r"(?!-)[A-Za-z0-9._@:/+~-]+")
+SKILL_NAME = re.compile(r"(?!\.+$)[^/\\:]+")
+
+
+def install_commands(manifest, categories):
+    plugins = manifest.get("plugins", {})
+    if "claude" in categories:
+        claude = plugins.get("claude", {})
+        for source in claude.get("marketplaces", {}).values():
+            yield ["claude", "plugin", "marketplace", "add", source], [source]
+        for plugin in claude.get("plugins", []):
+            yield ["claude", "plugin", "install", plugin], [plugin]
+    if selected(SHARED, categories):
+        for skill in manifest.get("skills", []):
+            values = [skill.get("sourceUrl", ""), skill.get("name", "")]
+            yield ["npx", "--yes", "skills", "add", values[0], "--skill", values[1], "-g", "-y"], values
+    if "dev" in categories:
+        for extension in manifest.get("vscodeExtensions", []):
+            yield ["code", "--install-extension", extension], [extension]
+
+
+def make_link(link, target):
+    if os.name == "nt":
+        # A junction needs no administrator rights or developer mode.
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def restore_links(env, links, done, manual):
+    for link, target in links.items():
+        names = []
+        for value, prefix in ((link, "home/.claude/skills/"), (target, "home/.agents/skills/")):
+            name = value[len(prefix):] if value.startswith(prefix) else ""
+            names.append(name if SKILL_NAME.fullmatch(name) else None)
+        if None in names:
+            manual.append(f"refused, not a skill link: {link} -> {target}")
+            continue
+        path = env.home / ".claude" / "skills" / names[0]
+        source = env.home / ".agents" / "skills" / names[1]
+        if os.path.lexists(path):
+            continue
+        if not source.is_dir():
+            manual.append(f"skill {names[0]}: link it to {source} after installing it")
+            continue
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                make_link(path, source)
+                done.append(f"linked {path}")
+            except OSError:
+                shutil.copytree(source, path)
+                done.append(f"copied {source} to {path}, the system refused a link")
+        except OSError as error:
+            manual.append(f"skill {names[0]}: {error}")
+
+
+def reinstall(env, manifest, categories, install, run=None, which=shutil.which):
+    """Returns (what was done, what is left to do by hand)."""
+    run = run or subprocess.run
+    done, manual = [], []
+    for command, values in install_commands(manifest, categories):
+        line = " ".join(command)
+        if not all(SAFE_VALUE.fullmatch(value) for value in values):
+            manual.append(f"refused, unsafe value in the package: {values!r}")
+            continue
+        program = which(command[0])
+        if not install or not program:
+            manual.append(line)
+            continue
+        try:
+            result = run([program] + command[1:], capture_output=True, text=True, timeout=600,
+                         stdin=subprocess.DEVNULL)
+            (done if result.returncode == 0 else manual).append(line)
+        except (OSError, subprocess.SubprocessError):
+            manual.append(line)
+    if "claude" in categories:
+        restore_links(env, manifest.get("links", {}), done, manual)
+    for tool, key in (("Codex", "codex"), ("Copilot", "copilot")):
+        category = "codex" if key == "codex" else "ai"
+        if category in categories:
+            manual.extend(f"{tool} plugin to reinstall: {name}"
+                          for name in manifest.get("plugins", {}).get(key, []))
+    return done, manual
