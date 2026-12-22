@@ -233,5 +233,46 @@ class Extras(Base):
         self.assertEqual(self.manifest(out)["vscodeExtensions"], ["a.b", "c.d"])
 
 
+class Paths(Base):
+    def test_encode_project(self):
+        self.assertEqual(m.encode_project(r"c:\Users\ann\git\app"), "c--Users-ann-git-app")
+        self.assertEqual(m.encode_project("/home/joão/a b"), "-home-jo-o-a-b")
+
+    def test_rewrite_windows_to_linux(self):
+        maps = [(r"C:\Users\João Silva\git", "/home/joao/dev"), (r"C:\Users\João Silva", "/home/joao")]
+        self.assertEqual(m.rewrite_paths(r'"C:\\Users\\João Silva\\git\\my app"', maps, "linux"),
+                         '"/home/joao/dev/my app"')
+        self.assertEqual(m.rewrite_paths("bash c:/Users/João Silva/.claude/x.sh -v /tmp", maps, "linux"),
+                         "bash /home/joao/.claude/x.sh -v /tmp")
+
+    def test_rewrite_keeps_the_escaping_on_windows(self):
+        maps = [(r"C:\Users\ann", r"D:\people\bo")]
+        self.assertEqual(m.rewrite_paths(r"C:\\Users\\ann\\x", maps, "windows"), r"D:\\people\\bo\\x")
+        self.assertEqual(m.rewrite_paths(r"C:\Users\ann\x", maps, "windows"), r"D:\people\bo\x")
+
+    def test_rewrite_linux_to_windows(self):
+        self.assertEqual(m.rewrite_paths('"/home/ann/git/x"', [("/home/ann", r"C:\Users\bo")], "windows"),
+                         '"C:/Users/bo/git/x"')
+
+    def test_rewrite_respects_boundaries_and_runs_once(self):
+        maps = [("/home/ann", "/home/ann/new")]
+        self.assertEqual(m.rewrite_paths("/home/ann-old/x /mnt/home/ann /home/ann/x", maps, "linux"),
+                         "/home/ann-old/x /mnt/home/ann /home/ann/new/x")
+
+    def test_project_paths_from_claude_json_and_transcripts(self):
+        env = self.make_home({
+            ".claude.json": json.dumps({"projects": {"C:/Users/ann/git/a": {}}}),
+            ".claude/projects/c--Users-ann-git-a/memory/m.md": "a",
+            ".claude/projects/c--Users-ann-git-b/s.jsonl": '{"type":"x"}\n{"cwd":"c:\\\\Users\\\\ann\\\\git\\\\b"}\n',
+            ".claude/projects/c--unknown/memory/m.md": "u",
+        })
+        self.assertEqual(m.project_paths(env), {"c--Users-ann-git-a": "C:/Users/ann/git/a",
+                                                "c--Users-ann-git-b": r"c:\Users\ann\git\b"})
+        out = self.tmp / "a.zip"
+        report = m.pack(env, ["claude"], False, out)
+        self.assertEqual(self.manifest(out)["reposDir"].replace("\\", "/").lower(), "c:/users/ann/git")
+        self.assertTrue(any("c--unknown" in note for note in report.notes))
+
+
 if __name__ == "__main__":
     unittest.main()

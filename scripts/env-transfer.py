@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from collections import namedtuple
+from collections import Counter, namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -548,6 +548,90 @@ def vscode_extensions(run, report):
     return []
 
 
+# --- paths -----------------------------------------------------------------------------------
+
+SEPARATOR = r"(?:\\\\|\\|/)"
+# A component of the path that follows a mapped prefix; stops before a following option or argument.
+COMPONENT = r"""(?:(?!\s-|\s/)[^\\/"'\n<>|:*?])+"""
+
+
+def encode_project(path):
+    """The folder name Claude Code gives a project under ~/.claude/projects."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def split_path(path):
+    return re.split(r"[\\/]+", path.rstrip("\\/"))
+
+
+def is_windows_path(path):
+    return bool(re.match(r"[A-Za-z]:", path))
+
+
+def rewrite_paths(text, mappings, system):
+    """Replaces old path prefixes, longest first and in one pass, in any separator or escaping form."""
+    ordered = sorted((m for m in mappings if m[0] and m[0] != m[1]), key=lambda m: -len(m[0]))
+    if not ordered:
+        return text
+    prefixes = []
+    for index, (old, _) in enumerate(ordered):
+        prefix = SEPARATOR.join(re.escape(part) for part in split_path(old))
+        if is_windows_path(old):
+            prefix = f"(?i:{prefix})"
+        prefixes.append(f"(?P<m{index}>{prefix})")
+    pattern = re.compile(r"(?<![\w.-])(?:" + "|".join(prefixes) + r")(?![\w-]|\.\w)"
+                         + f"(?P<rest>(?:{SEPARATOR}{COMPONENT})*)")
+
+    def replace(match):
+        index = next(i for i in range(len(ordered)) if match.group(f"m{i}") is not None)
+        old, new = ordered[index]
+        found = match.group(0)
+        separator = "/"
+        if system == "windows" and is_windows_path(old):
+            separator = "\\\\" if "\\\\" in found else "\\" if "\\" in found else "/"
+        parts = split_path(new) + [p for p in re.split(SEPARATOR, match.group("rest")) if p]
+        return separator.join(parts)
+
+    return pattern.sub(replace, text)
+
+
+def transcript_cwd(folder):
+    """The working folder recorded in the project's transcripts that matches the folder name."""
+    for transcript in sorted(folder.glob("*.jsonl")):
+        try:
+            with transcript.open(encoding="utf-8", errors="replace") as lines:
+                for line in lines:
+                    found = re.search(r'"cwd":\s*("(?:\\.|[^"\\])*")', line)
+                    if found:
+                        cwd = json.loads(found.group(1))
+                        if encode_project(cwd).lower() == folder.name.lower():
+                            return cwd
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def project_paths(env):
+    """Real path of each Claude project folder; folders whose path cannot be found are absent."""
+    folder = env.home / ".claude" / "projects"
+    try:
+        known = json.loads((env.home / ".claude.json").read_text(encoding="utf-8-sig")).get("projects", {})
+    except (OSError, ValueError):
+        known = {}
+    by_name = {encode_project(path).lower(): path for path in known}
+    paths = {}
+    for name in child_names(folder):
+        path = by_name.get(name.lower()) or transcript_cwd(folder / name)
+        if path:
+            paths[name] = path
+    return paths
+
+
+def common_parent(paths):
+    parents = Counter("/".join(split_path(path)[:-1]) for path in paths)
+    return parents.most_common(1)[0][0] if parents else ""
+
+
 # --- pack ------------------------------------------------------------------------------------
 
 def pack(env, categories, history, output, run=None):
@@ -560,11 +644,16 @@ def pack(env, categories, history, output, run=None):
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "categories": list(categories),
         "history": history,
-        "plugins": {}, "skills": [], "links": {}, "vscodeExtensions": [],
+        "plugins": {}, "skills": [], "links": {}, "vscodeExtensions": [], "projects": {}, "reposDir": "",
     }
     if "claude" in categories:
         manifest["plugins"]["claude"] = claude_plugins(env, report)
         manifest["links"] = skill_links(env, report)
+        manifest["projects"] = project_paths(env)
+        manifest["reposDir"] = common_parent(manifest["projects"].values())
+        report.notes.extend(f"project path unknown, the folder keeps its name: {name}"
+                            for name in child_names(env.home / ".claude" / "projects")
+                            if name not in manifest["projects"])
     if "codex" in categories:
         manifest["plugins"]["codex"] = codex_plugins(env)
     if "ai" in categories:
