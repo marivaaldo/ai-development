@@ -274,5 +274,102 @@ class Paths(Base):
         self.assertTrue(any("c--unknown" in note for note in report.notes))
 
 
+class Restore(Base):
+    OLD = r"C:\Users\ann"
+
+    def package(self, **extra):
+        source = self.make_home({
+            ".claude/CLAUDE.md": "new rules, see C:\\Users\\ann\\notes",
+            ".claude.json": json.dumps({"mcpServers": {"s": {"command": "x", "env": {"K": "secret-value"}}},
+                                        "projects": {"C:/Users/ann/git/app": {"allowedTools": ["Bash"]}}}),
+            ".claude/settings.json": json.dumps({"statusLine": {"command": self.OLD + r"\bin\line.ps1"}}),
+            ".claude/projects/C--Users-ann-git-app/memory/m.md": "memory",
+            ".claude/projects/C--Users-ann-git-app/s.jsonl":
+                json.dumps({"cwd": self.OLD + r"\git\app", "text": self.OLD}) + "\n",
+            ".codex/config.toml": f"[windows]\nsandbox = \"x\"\n\n[projects.'{self.OLD}\\git\\app']\n"
+                                  "trust_level = \"trusted\"\n",
+            **extra,
+        }, name="source")
+        out = self.tmp / "p.zip"
+        manifest_env = m.Env(source.home, "windows", source.home / "AppData" / "Roaming")
+        with mock.patch.object(m, "project_paths",
+                               return_value={"C--Users-ann-git-app": self.OLD + r"\git\app"}):
+            m.pack(manifest_env, ["claude", "codex"], True, out)
+        return out
+
+    MAPS = [(r"C:\Users\ann\git", "/home/bo/dev"), (r"C:\Users\ann", "/home/bo")]
+
+    def restore(self, env, package, name="backup"):
+        actions, notes = m.plan_restore(env, package, list(m.CATEGORIES), self.MAPS)
+        return m.apply_restore(env, actions, self.tmp / name), notes
+
+    def test_round_trip_windows_to_linux(self):
+        package, env = self.package(), self.make_home({}, name="dest")
+        report, _ = self.restore(env, package)
+        self.assertEqual(report.errors, [])
+        project = env.home / ".claude" / "projects" / "-home-bo-dev-app"
+        self.assertEqual((project / "memory" / "m.md").read_text(), "memory")
+        line = json.loads((project / "s.jsonl").read_text())
+        self.assertEqual(line, {"cwd": "/home/bo/dev/app", "text": self.OLD})
+        settings = json.loads((env.home / ".claude" / "settings.json").read_text())
+        self.assertEqual(settings["statusLine"]["command"], "/home/bo/bin/line.ps1")
+        config = (env.home / ".codex" / "config.toml").read_text()
+        self.assertNotIn("[windows]", config)
+        self.assertIn("[projects.'/home/bo/dev/app']", config)
+        self.assertIn(r"C:\Users\ann\notes", (env.home / ".claude" / "CLAUDE.md").read_text())
+        self.assertTrue(any(".claude.json" in f for f, _ in report.redactions))
+
+    def test_backup_merge_and_extras(self):
+        package = self.package()
+        env = self.make_home({
+            ".claude/CLAUDE.md": "old rules", ".claude/extra.md": "mine",
+            ".claude.json": json.dumps({"oauthAccount": {"a": 1}, "mcpServers": {"own": {"command": "y"}}}),
+        }, name="dest")
+        self.restore(env, package)
+        self.assertEqual((self.tmp / "backup" / "home" / ".claude" / "CLAUDE.md").read_text(), "old rules")
+        self.assertEqual((env.home / ".claude" / "extra.md").read_text(), "mine")
+        data = json.loads((env.home / ".claude.json").read_text())
+        self.assertEqual(data["oauthAccount"], {"a": 1})
+        self.assertEqual(set(data["mcpServers"]), {"own", "s"})
+        self.assertEqual(data["projects"]["/home/bo/dev/app"], {"allowedTools": ["Bash"]})
+
+    def test_restore_twice_is_stable(self):
+        package, env = self.package(), self.make_home({}, name="dest")
+        self.restore(env, package)
+        target = env.home / ".claude.json"
+        target.write_text(target.read_text().replace("<REDACTED>", "filled-in"))
+        report, _ = self.restore(env, package, "backup2")
+        self.assertIn("filled-in", target.read_text())
+        self.assertEqual(report.files, [])
+        self.assertFalse((self.tmp / "backup2").exists())
+
+    def test_malicious_entries_are_refused(self):
+        package = self.tmp / "evil.zip"
+        names = ["home/../evil", "home//etc/x", "home/C:/x", "home/.ssh/authorized_keys"]
+        with zipfile.ZipFile(package, "w") as z:
+            z.writestr("manifest.json", json.dumps({"version": 1, "system": "linux", "home": "/h"}))
+            for name in names:
+                z.writestr(name, "evil")
+        env = self.make_home({}, name="dest")
+        actions, notes = m.plan_restore(env, package, list(m.CATEGORIES), [])
+        self.assertEqual(actions, [])
+        self.assertEqual(len([n for n in notes if "refused" in n]), len(names))
+
+    def test_unknown_version_writes_nothing(self):
+        package = self.tmp / "future.zip"
+        with zipfile.ZipFile(package, "w") as z:
+            z.writestr("manifest.json", json.dumps({"version": 99}))
+            z.writestr("home/.claude/CLAUDE.md", "x")
+        with self.assertRaises(ValueError):
+            m.plan_restore(self.make_home({}, name="dest"), package, ["claude"], [])
+
+    def test_default_mappings(self):
+        manifest = {"home": self.OLD, "reposDir": "C:/Users/ann/git"}
+        env = m.Env(Path("/home/bo"), "linux", None)
+        self.assertEqual(m.default_repos_dir(manifest, env), "/home/bo/git")
+        self.assertEqual(m.build_mappings(manifest, env, "/home/bo/dev"),
+                         [("C:/Users/ann/git", "/home/bo/dev"), (self.OLD, str(env.home))])
+
+
 if __name__ == "__main__":
     unittest.main()

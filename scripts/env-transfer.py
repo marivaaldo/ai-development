@@ -688,3 +688,172 @@ def pack(env, categories, history, output, run=None):
         manifest["redactions"] = [{"file": f, "key": k} for f, k in report.redactions]
         archive.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
     return report
+
+
+# --- restore ---------------------------------------------------------------------------------
+
+Action = namedtuple("Action", "arcname dest data exists changed missing")
+
+# Files whose paths are rewritten. Instructions and memories are the user's text and stay as they are.
+CONFIGS = re.compile(r"home/(\.claude\.json|\.claude/settings\.json|\.codex/config\.toml|\.gemini/settings\.json|"
+                     r"\.copilot/(config|mcp-config)\.json|\.continue/.+)|claude-desktop/.+|vscode/settings\.json")
+TRANSCRIPTS = re.compile(r"home/\.(claude/projects|codex/sessions)/.+\.jsonl")
+
+
+def read_manifest(zip_path):
+    with zipfile.ZipFile(zip_path) as archive:
+        try:
+            manifest = json.loads(archive.read("manifest.json"))
+        except KeyError:
+            raise ValueError("not a package: manifest.json is missing")
+    if manifest.get("version") != VERSION:
+        raise ValueError(f"unsupported package version: {manifest.get('version')}")
+    return manifest
+
+
+def default_repos_dir(manifest, env):
+    """Where the old repositories folder would be under the new home."""
+    old = manifest.get("reposDir", "")
+    if not old:
+        return ""
+    return rewrite_paths(old, [(manifest["home"], str(env.home))], env.system)
+
+
+def build_mappings(manifest, env, repos_dir=None):
+    mappings = []
+    if manifest.get("reposDir"):
+        mappings.append((manifest["reposDir"], repos_dir or default_repos_dir(manifest, env)))
+    mappings.append((manifest["home"], str(env.home)))
+    return mappings
+
+
+def drop_section(text, name):
+    return re.sub(rf"(?ms)^\[{re.escape(name)}\]\r?\n.*?(?=^\[|\Z)", "", text)
+
+
+def rewrite_cwd(text, mappings, system):
+    def replace(match):
+        cwd = json.loads(match.group(2))
+        new = rewrite_paths(cwd, mappings, system)
+        return match.group(0) if new == cwd else match.group(1) + json.dumps(new, ensure_ascii=False)
+
+    return re.sub(r'("cwd":\s*)("(?:\\.|[^"\\])*")', replace, text)
+
+
+def merge_claude_json(package, existing):
+    merged = json.loads(json.dumps(existing))
+    for name, server in package.get("mcpServers", {}).items():
+        merged.setdefault("mcpServers", {})[name] = server
+    for path, project in package.get("projects", {}).items():
+        merged.setdefault("projects", {}).setdefault(path, {}).update(project)
+    return merged
+
+
+def adapt(arcname, data, existing, env, manifest, mappings):
+    """The content to write on this machine, from the packaged content and what is already there."""
+    if arcname.endswith(".sqlite"):
+        return data
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    if TRANSCRIPTS.fullmatch(arcname):
+        text = rewrite_cwd(text, mappings, env.system)
+    elif CONFIGS.fullmatch(arcname):
+        text = rewrite_paths(text, mappings, env.system)
+    if arcname == "home/.codex/config.toml" and env.system != "windows":
+        text = drop_section(text, "windows")
+    old = existing.decode("utf-8", errors="replace") if existing is not None else None
+    if old is not None and MARKER in text:
+        text = restore_secrets(text, old, arcname)
+    if arcname == "home/.claude.json":
+        current = json.loads(old.lstrip("\ufeff")) if old else {}
+        merged = merge_claude_json(json.loads(text), current)
+        if old and merged == current:
+            return existing
+        text = json.dumps(merged, indent=2, ensure_ascii=False)
+    return text.encode("utf-8")
+
+
+def missing_secrets(arcname, data, manifest):
+    """Keys the user still has to fill in."""
+    if arcname.endswith(".sqlite"):
+        return [r["key"] for r in manifest.get("redactions", []) if r["file"] == arcname]
+    if MARKER.encode() not in data:
+        return []
+    text = data.decode("utf-8", errors="replace").lstrip("\ufeff")
+    try:
+        return [s.key for s in find_secrets(text, arcname) if MARKER in text[s.start:s.end]]
+    except ValueError:
+        return ["(see file)"]
+
+
+def destination(env, arcname, manifest, mappings):
+    root, rel = arcname.split("/", 1)
+    project = re.match(r"\.claude/projects/([^/]+)/(.+)", rel)
+    real = manifest.get("projects", {}).get(project.group(1)) if project else None
+    if real:
+        folder = encode_project(rewrite_paths(real, mappings, env.system))
+        rel = f".claude/projects/{folder}/{project.group(2)}"
+    return root_dir(env, root).joinpath(*rel.split("/"))
+
+
+def unmapped_paths(arcname, data, env):
+    text = data.decode("utf-8", errors="replace").replace("\\\\", "\\").replace("\\", "/")
+    home = str(env.home).replace("\\", "/").lower()
+    found = re.findall(r"(?<![\w.])(?:[A-Za-z]:/|/(?:Users|home)/)[^\"'\n]*", text)
+    return sorted({f"{arcname}: path not mapped: {p}" for p in found if not p.lower().startswith(home)})
+
+
+def plan_restore(env, zip_path, categories, mappings):
+    manifest = read_manifest(zip_path)
+    actions, notes = [], []
+    with zipfile.ZipFile(zip_path) as archive:
+        for arcname in archive.namelist():
+            if arcname == "manifest.json":
+                continue
+            found = classify(arcname)
+            if found is None:
+                notes.append(f"refused, not an allowed destination: {arcname}")
+                continue
+            if not selected(found[0], categories):
+                continue
+            dest = destination(env, arcname, manifest, mappings)
+            try:
+                existing = dest.read_bytes() if dest.exists() else None
+                data = adapt(arcname, archive.read(arcname), existing, env, manifest, mappings)
+            except (OSError, ValueError) as error:
+                notes.append(f"failed: {dest}: {error}")
+                continue
+            if CONFIGS.fullmatch(arcname):
+                notes.extend(unmapped_paths(arcname, data, env))
+            actions.append(Action(arcname, dest, data, existing is not None, data != existing,
+                                  missing_secrets(arcname, data, manifest)))
+    return actions, notes
+
+
+def apply_restore(env, actions, backup_dir):
+    report = Report()
+    for action in actions:
+        report.redactions.extend((action.arcname, key) for key in action.missing)
+        if not action.changed:
+            continue
+        try:
+            # A database's journal files belong to the old content.
+            siblings = [Path(str(action.dest) + s) for s in ("-wal", "-shm")] \
+                if action.arcname.endswith(".sqlite") else []
+            for path in [action.dest] + siblings:
+                if path.exists():
+                    saved = backup_dir.joinpath(*action.arcname.split("/")[:-1], path.name)
+                    saved.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, saved)
+                    report.notes.append(f"backed up: {path}")
+            for path in siblings:
+                path.unlink(missing_ok=True)
+            action.dest.parent.mkdir(parents=True, exist_ok=True)
+            action.dest.write_bytes(action.data)
+        except OSError as error:
+            report.errors.append(f"{action.dest}: {error}")
+            continue
+        report.files.append(action.arcname)
+    return report
