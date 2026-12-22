@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -419,6 +421,89 @@ class Reinstall(Base):
             skill = env.home / ".claude" / "skills" / "third"
             self.assertEqual((skill / "SKILL.md").read_text(), "s")
             self.assertEqual(m.is_dir_link(skill), failure is None)
+
+
+class Cli(Base):
+    FILES = {".claude/CLAUDE.md": "rules", ".codex/AGENTS.md": "codex"}
+
+    def run_main(self, argv, env, answers=()):
+        replies, output = list(answers), io.StringIO()
+
+        def ask(prompt):
+            output.write(prompt + "\n")
+            return replies.pop(0)
+
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = m.main([str(a) for a in argv], env=env, input_fn=ask)
+        return code, output.getvalue()
+
+    def package(self):
+        out = self.tmp / "p.zip"
+        self.run_main(["pack", "--only", "claude,codex", "--output", out], self.make_home(self.FILES, name="src"))
+        return out
+
+    def test_menu_selection_packs_chosen_categories(self):
+        out = self.tmp / "a.zip"
+        code, output = self.run_main(["pack", "--output", out], self.make_home(self.FILES), ["9", "2", "n"])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(set(self.entries(out)), {"manifest.json", "home/.codex/AGENTS.md"})
+        self.assertIn("private", output)
+
+    def test_only_flag_never_prompts(self):
+        package = self.package()
+        env = self.make_home({}, name="dest")
+        code, output = self.run_main(["restore", package, "--only", "claude", "--no-install"], env)
+        self.assertEqual(code, 0, output)
+        self.assertTrue((env.home / ".claude" / "CLAUDE.md").exists())
+        self.assertFalse((env.home / ".codex").exists())
+        self.assertIn("Log in again", output)
+
+    def test_dry_run_and_declined_confirmation_write_nothing(self):
+        package = self.package()
+        for argv, answers in ((["--dry-run", "--only", "claude"], []), (["--no-install"], ["all", "n"])):
+            env = self.make_home({}, name="dest")
+            code, output = self.run_main(["restore", package] + argv, env, answers)
+            self.assertEqual(code, 0, output)
+            self.assertEqual(list(env.home.iterdir()), [])
+            self.assertIn("CLAUDE.md", output)
+
+    def test_backup_goes_under_the_home(self):
+        package = self.package()
+        env = self.make_home({".claude/CLAUDE.md": "old"}, name="dest")
+        self.run_main(["restore", package, "--only", "claude", "--no-install"], env)
+        saved = list((env.home / ".env-transfer-backup").rglob("CLAUDE.md"))
+        self.assertEqual([p.read_text() for p in saved], ["old"])
+
+    def test_exit_codes(self):
+        env = self.make_home({".claude/settings.json": "{broken"})
+        self.assertEqual(self.run_main(["pack", "--only", "claude", "--output", self.tmp / "a.zip"], env)[0], 1)
+        self.assertEqual(self.run_main(["restore", self.tmp / "missing.zip"], env)[0], 2)
+        self.assertEqual(self.run_main(["pack", "--only", "nope"], env)[0], 2)
+        self.assertEqual(self.run_main(["restore", self.tmp / "a.zip", "--map", "bad"], env)[0], 2)
+
+
+class FoundOnARealMachine(Base):
+    def test_empty_json_is_not_an_error(self):
+        env = self.make_home({".gemini/config/mcp_config.json": "", ".gemini/settings.json": " \n"})
+        report = m.pack(env, ["ai"], False, self.tmp / "a.zip")
+        self.assertEqual(report.errors, [])
+        self.assertEqual(len(report.files), 2)
+
+    def test_only_missing_paths_are_reported_as_unmapped(self):
+        env = self.make_home({})
+        here = (self.tmp / "tool.exe")
+        here.write_text("x")
+        data = json.dumps({"a": here.as_posix(), "b": "Q:/nowhere/tool.exe"}).encode()
+        notes = m.unmapped_paths("home/.claude.json", data, env)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("Q:/nowhere", notes[0])
+
+    def test_unknown_project_is_noted_only_when_something_of_it_is_packed(self):
+        env = self.make_home({".claude/projects/c--with/memory/m.md": "m",
+                              ".claude/projects/c--without/s.jsonl": "{}"})
+        notes = " ".join(m.pack(env, ["claude"], False, self.tmp / "a.zip").notes)
+        self.assertIn("c--with", notes)
+        self.assertNotIn("c--without", notes)
 
 
 if __name__ == "__main__":

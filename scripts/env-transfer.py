@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Packs the global AI and development setup into a zip and restores it on another machine."""
+import argparse
 import json
 import os
 import platform
@@ -244,6 +245,8 @@ def json_strings(text):
             tokens.append((match.lastgroup, match.start(), match.end()))
         position = match.end()
     found, index = [], 0
+    if not tokens:
+        return found
 
     def take():
         nonlocal index
@@ -651,9 +654,10 @@ def pack(env, categories, history, output, run=None):
         manifest["links"] = skill_links(env, report)
         manifest["projects"] = project_paths(env)
         manifest["reposDir"] = common_parent(manifest["projects"].values())
+        packed = {item.arcname.split("/")[3] for item in items
+                  if item.arcname.startswith("home/.claude/projects/")}
         report.notes.extend(f"project path unknown, the folder keeps its name: {name}"
-                            for name in child_names(env.home / ".claude" / "projects")
-                            if name not in manifest["projects"])
+                            for name in sorted(packed - set(manifest["projects"])))
     if "codex" in categories:
         manifest["plugins"]["codex"] = codex_plugins(env)
     if "ai" in categories:
@@ -802,7 +806,7 @@ def unmapped_paths(arcname, data, env):
     text = data.decode("utf-8", errors="replace").replace("\\\\", "\\").replace("\\", "/")
     home = str(env.home).replace("\\", "/").lower()
     found = re.findall(r"(?<![\w.])(?:[A-Za-z]:/|/(?:Users|home)/)[^\"'\n]*", text)
-    return sorted({f"{arcname}: path not mapped: {p}" for p in found if not p.lower().startswith(home)})
+    return sorted({f"{arcname}: path not mapped: {p}" for p in found if not p.lower().startswith(home) and not os.path.exists(p)})
 
 
 def plan_restore(env, zip_path, categories, mappings):
@@ -947,3 +951,173 @@ def reinstall(env, manifest, categories, install, run=None, which=shutil.which):
             manual.extend(f"{tool} plugin to reinstall: {name}"
                           for name in manifest.get("plugins", {}).get(key, []))
     return done, manual
+
+
+# --- command line ----------------------------------------------------------------------------
+
+LABELS = {"claude": "Claude Code", "codex": "Codex", "ai": "Other assistants (Gemini, Copilot, Continue)",
+          "dev": "Development environment (git, npm, SSH and AWS config, VS Code)"}
+BACKUP_FOLDER = ".env-transfer-backup"
+
+
+def category_list(value):
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    unknown = [name for name in names if name not in CATEGORIES]
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(f"choose from {','.join(CATEGORIES)}")
+    return names
+
+
+def mapping(value):
+    old, separator, new = value.partition("=")
+    if not (old and separator and new):
+        raise argparse.ArgumentTypeError("expected OLD=NEW")
+    return old, new
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog="env-transfer.py", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("pack", "restore"):
+        command = commands.add_parser(name)
+        command.add_argument("--only", type=category_list, help="categories, without asking: " + ",".join(CATEGORIES))
+        if name == "pack":
+            command.add_argument("--history", action="store_true", help="include conversation history")
+            command.add_argument("--output", type=Path, help="package to write")
+        else:
+            command.add_argument("file", type=Path)
+            command.add_argument("--map", action="append", default=[], type=mapping, metavar="OLD=NEW")
+            command.add_argument("--dry-run", action="store_true", help="show the plan and stop")
+            command.add_argument("--no-install", action="store_true", help="print install commands, run none")
+    return parser.parse_args(argv)
+
+
+def confirm(question, input_fn):
+    return input_fn(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def choose(options, input_fn):
+    """options: (category, detail). Returns the chosen categories, or an empty list."""
+    for number, (category, detail) in enumerate(options, 1):
+        print(f"  {number}. {LABELS[category]}{detail}")
+    while True:
+        answer = input_fn("Numbers separated by spaces, 'all', or empty to cancel: ").strip().lower()
+        if not answer:
+            return []
+        if answer == "all":
+            return [category for category, _ in options]
+        numbers = answer.replace(",", " ").split()
+        if all(n.isdigit() and 1 <= int(n) <= len(options) for n in numbers):
+            return [options[int(n) - 1][0] for n in numbers]
+        print("Not a choice on the list.")
+
+
+def size_of(items):
+    total = 0
+    for item in items:
+        try:
+            total += item.path.stat().st_size
+        except OSError:
+            pass
+    return f"{total / 1024:.0f} KB" if total < 1024 * 1024 else f"{total / 1024 / 1024:.1f} MB"
+
+
+def section(title, lines):
+    if lines:
+        print(f"\n{title} ({len(lines)}):")
+        for line in lines:
+            print(f"  {line}")
+
+
+def run_pack(args, env, input_fn):
+    categories, history = args.only, args.history
+    if not categories:
+        options = []
+        for category in CATEGORIES:
+            items = collect(env, [category], False)[0]
+            if items:
+                options.append((category, f" - {len(items)} files, {size_of(items)}"))
+        print("What should be packed?")
+        categories = choose(options, input_fn)
+        if not categories:
+            print("Nothing chosen.")
+            return 0
+        history = history or confirm("Include conversation history?", input_fn)
+    output = args.output or Path(f"env-{platform.node() or 'host'}-{datetime.now():%Y-%m-%d}.zip")
+    report = pack(env, categories, history, output)
+    print(f"\n{len(report.files)} files packed into {output.resolve()}")
+    section("Secrets removed", [f"{name}: {key}" for name, key in report.redactions])
+    section("Found and left out", report.left_out)
+    section("Notes", report.notes)
+    section("Errors", report.errors)
+    print("\nSecrets are found by pattern, so one written in free text can be missed. "
+          "Keep the package private.")
+    return 1 if report.errors else 0
+
+
+def run_restore(args, env, input_fn):
+    try:
+        manifest = read_manifest(args.file)
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
+        print(f"Cannot use {args.file}: {error}", file=sys.stderr)
+        return 2
+    categories, repos_dir = args.only, None
+    if not categories:
+        print("What should be restored?")
+        categories = choose([(c, "") for c in manifest.get("categories", []) if c in CATEGORIES], input_fn)
+        if not categories:
+            print("Nothing chosen.")
+            return 0
+        if manifest.get("reposDir"):
+            default = default_repos_dir(manifest, env)
+            answer = input_fn(f"Repositories folder here (was {manifest['reposDir']}) [{default}]: ")
+            repos_dir = os.path.expanduser(answer.strip()) or default
+    mappings = list(args.map) + build_mappings(manifest, env, repos_dir)
+    actions, notes = plan_restore(env, args.file, categories, mappings)
+    changes = [a for a in actions if a.changed]
+    section("To overwrite (a backup is kept)", [str(a.dest) for a in changes if a.exists])
+    section("To create", [str(a.dest) for a in changes if not a.exists])
+    section("Notes", notes)
+    print(f"\n{len(actions) - len(changes)} files are already up to date.")
+    if args.dry_run:
+        return 0
+    if not args.only:
+        print("Close the AI tools first, they may rewrite their files while running.")
+        if not confirm("Apply?", input_fn):
+            print("Nothing written.")
+            return 0
+
+    report = apply_restore(env, actions, env.home / BACKUP_FOLDER / f"{datetime.now():%Y%m%d-%H%M%S-%f}")
+    done, manual = reinstall(env, manifest, categories, not args.no_install)
+    print(f"\n{len(report.files)} files restored.")
+    section("Backed up", [n[len("backed up: "):] for n in report.notes])
+    if report.notes:
+        print(f"  Copies are in {env.home / BACKUP_FOLDER}")
+    section("Fill in (removed from the package)", [f"{name}: {key}" for name, key in report.redactions])
+    section("Reinstalled", done)
+    section("Not reinstalled, run by hand", manual)
+    logins = {"claude": "Claude Code: run `claude` and /login", "codex": "Codex: run `codex login`",
+              "ai": "Gemini, Copilot and Continue: sign in again", "dev": "git, npm and AWS credentials, and SSH keys"}
+    section("Log in again", [logins[c] for c in categories if c in logins])
+    section("Errors", report.errors)
+    failed = report.errors or any(note.startswith("failed:") for note in notes)
+    return 1 if failed else 0
+
+
+def main(argv, env=None, input_fn=input):
+    try:
+        args = parse_args(argv)
+    except SystemExit as exit_request:
+        return exit_request.code
+    handler = run_pack if args.command == "pack" else run_restore
+    try:
+        return handler(args, env or current_env(), input_fn)
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    # A redirected Windows console may not encode every path.
+    sys.stdout.reconfigure(errors="replace")
+    sys.exit(main(sys.argv[1:]))

@@ -1,2 +1,6 @@
 docs/superpowers/*
 dist/
+
+__pycache__/
+*.zip
+.env-transfer-backup/

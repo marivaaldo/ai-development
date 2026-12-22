@@ -21,6 +21,16 @@ A provider-agnostic kit of skills, prompts, templates, and patterns for AI-first
 
 `install.sh` supports `--provider` (`claude|gemini|codex|windsurf`) and `--skill` (name or `all`). Without flags it prompts interactively.
 
+```bash
+# Pack the global setup of this machine, and restore it on another
+python scripts/env-transfer.py pack
+python scripts/env-transfer.py restore <package.zip>
+python -m unittest discover -s scripts/tests   # its tests
+```
+
+`env-transfer.py` is a single cross-platform implementation, so the parity rule below does not apply to it. It
+packs and restores only what its `ALLOW` list names: a new file of a tool is added there.
+
 ## Architecture
 
 ### Kit layout
