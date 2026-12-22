@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 from collections import Counter, namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,13 +57,13 @@ def root_dir(env, root):
 ALLOW = [(re.compile(pattern), category, history) for pattern, category, history in (
     (r"home/\.claude/(CLAUDE\.md|settings\.json)", "claude", False),
     (r"home/\.claude/(commands|agents|plans)/.+", "claude", False),
-    (r"home/\.claude/skills/(?!synced/|\.trash/).+", "claude", False),
+    (r"home/\.claude/skills/(?!(?i:synced|\.trash)/).+", "claude", False),
     (r"home/\.claude/projects/[^/]+/memory/.+", "claude", False),
     (r"home/\.claude/projects/[^/]+/(?!memory/).+", "claude", True),
     (r"home/\.claude/history\.jsonl", "claude", True),
     (r"home/\.claude\.json", "claude", False),
     (r"home/\.codex/(AGENTS\.md|config\.toml|memories_\d+\.sqlite)", "codex", False),
-    (r"home/\.codex/skills/(?!\.system/).+", "codex", False),
+    (r"home/\.codex/skills/(?!(?i:\.system)/).+", "codex", False),
     (r"home/\.codex/claude-memory/.+", "codex", False),
     (r"home/\.codex/sessions/.+", "codex", True),
     (r"home/\.codex/session_index\.jsonl", "codex", True),
@@ -78,7 +79,8 @@ ALLOW = [(re.compile(pattern), category, history) for pattern, category, history
 
 def classify(arcname):
     parts = arcname.split("/")
-    if any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts):
+    # Windows drops a trailing dot or space, which would make two names one folder.
+    if any(not part or part[-1] in ". " or "\\" in part or ":" in part for part in parts):
         return None
     for pattern, category, history in ALLOW:
         if pattern.fullmatch(arcname):
@@ -923,14 +925,44 @@ CONFIGS = re.compile(r"home/(\.claude\.json|\.claude/settings\.json|\.codex/conf
 TRANSCRIPTS = re.compile(r"home/\.(claude/projects|codex/sessions)/.+\.jsonl")
 
 
+# The shape of each manifest field: a type, [item] for a list, {str: value} for a map,
+# or {name: shape} for an object with known fields.
+MANIFEST_SHAPE = {
+    "system": str, "home": str, "reposDir": str, "categories": [str], "projects": {str: str}, "links": {str: str},
+    "vscodeExtensions": [str], "skills": [{"name": str, "sourceUrl": str}],
+    "redactions": [{"file": str, "key": str}],
+    "plugins": {"claude": {"marketplaces": {str: str}, "plugins": [str]}, "codex": [str], "copilot": [str]},
+}
+# Fields that each entry of a list of objects must have.
+REQUIRED = {"file", "key"}
+
+
+def has_shape(value, shape):
+    if isinstance(shape, type):
+        return isinstance(value, shape)
+    if isinstance(shape, list):
+        return isinstance(value, list) and all(has_shape(item, shape[0]) for item in value)
+    if not isinstance(value, dict):
+        return False
+    if str in shape:
+        return all(has_shape(item, shape[str]) for item in value.values())
+    if REQUIRED <= shape.keys() and not REQUIRED <= value.keys():
+        return False
+    return all(has_shape(value[name], inner) for name, inner in shape.items() if name in value)
+
+
 def read_manifest(zip_path):
     with zipfile.ZipFile(zip_path) as archive:
         try:
             manifest = json.loads(archive.read("manifest.json"))
         except KeyError:
             raise ValueError("not a package: manifest.json is missing")
+    if not isinstance(manifest, dict):
+        raise ValueError("not a package: the manifest is not an object")
     if manifest.get("version") != VERSION:
         raise ValueError(f"unsupported package version: {manifest.get('version')}")
+    if not manifest.get("home") or not has_shape(manifest, MANIFEST_SHAPE):
+        raise ValueError("the manifest is malformed")
     return manifest
 
 
@@ -1052,7 +1084,7 @@ def plan_restore(env, zip_path, categories, mappings):
             try:
                 existing = dest.read_bytes() if dest.exists() else None
                 data = adapt(arcname, archive.read(entry), existing, env, manifest, mappings)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, zipfile.BadZipFile, zlib.error) as error:
                 notes.append(f"failed: {dest}: {error}")
                 continue
             if CONFIGS.fullmatch(arcname):
@@ -1061,6 +1093,21 @@ def plan_restore(env, zip_path, categories, mappings):
                                   missing_secrets(arcname, data, manifest),
                                   bool((entry.external_attr >> 16) & 0o100)))
     return actions, notes
+
+
+# Files that hold, or will hold once filled in, what gives access to an account or a machine.
+PRIVATE = re.compile(r"home/(\.ssh/.+|\.aws/config|\.npmrc|\.gitconfig|\.claude\.json|\.claude/settings\.json|"
+                     r"\.codex/config\.toml|\.(continue|copilot|gemini)/.+)|claude-desktop/.+")
+
+
+def set_permissions(action):
+    """POSIX only: owner-only for private files, and the executable bit the file had."""
+    if PRIVATE.fullmatch(action.arcname):
+        os.chmod(action.dest, 0o600)
+        if action.arcname.startswith("home/.ssh/"):
+            os.chmod(action.dest.parent, 0o700)
+    elif action.executable:
+        os.chmod(action.dest, os.stat(action.dest).st_mode | 0o100)
 
 
 def apply_restore(env, actions, backup_dir):
@@ -1083,8 +1130,8 @@ def apply_restore(env, actions, backup_dir):
                 path.unlink(missing_ok=True)
             action.dest.parent.mkdir(parents=True, exist_ok=True)
             action.dest.write_bytes(action.data)
-            if action.executable and env.system != "windows":
-                os.chmod(action.dest, os.stat(action.dest).st_mode | 0o100)
+            if env.system != "windows":
+                set_permissions(action)
         except OSError as error:
             report.errors.append(f"{action.dest}: {error}")
             continue
@@ -1097,6 +1144,18 @@ def apply_restore(env, actions, backup_dir):
 # Package values go into commands, and on Windows some of those programs are batch files.
 SAFE_VALUE = re.compile(r"(?!-)[A-Za-z0-9._@:/+~-]+")
 SKILL_NAME = re.compile(r"(?!\.+$)[^/\\:]+")
+
+
+LOCAL_PATH = re.compile(r"[A-Za-z]:|[\\/~.]")
+
+
+def refusal(command, values):
+    """Why a command built from package values is not run, or None."""
+    if all(SAFE_VALUE.fullmatch(value) for value in values):
+        return None
+    if command[:4] == ["claude", "plugin", "marketplace", "add"] and LOCAL_PATH.match(values[0]):
+        return f"local marketplace, add it by hand once its folder is on this machine: {values[0]!r}"
+    return f"refused, unsafe value in the package: {values!r}"
 
 
 def install_commands(manifest, categories):
@@ -1159,8 +1218,9 @@ def reinstall(env, manifest, categories, install, run=None, which=shutil.which):
     done, manual = [], []
     for command, values in install_commands(manifest, categories):
         line = " ".join(command)
-        if not all(SAFE_VALUE.fullmatch(value) for value in values):
-            manual.append(f"refused, unsafe value in the package: {values!r}")
+        refused = refusal(command, values)
+        if refused:
+            manual.append(refused)
             continue
         program = which(command[0])
         if not install or not program:
@@ -1287,7 +1347,7 @@ def run_pack(args, env, input_fn):
 def run_restore(args, env, input_fn):
     try:
         manifest = read_manifest(args.file)
-    except (OSError, ValueError, zipfile.BadZipFile) as error:
+    except (OSError, ValueError, zipfile.BadZipFile, zlib.error) as error:
         print(f"Cannot use {args.file}: {error}", file=sys.stderr)
         return 2
     categories, repos_dir = args.only, None
@@ -1308,7 +1368,7 @@ def run_restore(args, env, input_fn):
     section("To create", [str(a.dest) for a in changes if not a.exists])
     section("Notes", notes)
     section("Commands from the package, to install what it lists" + (" (by hand)" if args.no_install else ""),
-            [" ".join(command) if all(SAFE_VALUE.fullmatch(v) for v in values) else f"refused: {values!r}"
+            [refusal(command, values) or " ".join(command)
              for command, values in install_commands(manifest, categories)])
     print(f"\n{len(actions) - len(changes)} files are already up to date.")
     if args.dry_run:

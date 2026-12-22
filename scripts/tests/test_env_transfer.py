@@ -661,5 +661,68 @@ class ReviewSafety(Base):
         self.assertTrue(chmod.call_args.args[1] & 0o100)
 
 
+class Pending(Base):
+    def package(self, manifest, entries=()):
+        out = self.tmp / "p.zip"
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr("manifest.json", manifest if isinstance(manifest, str) else json.dumps(manifest))
+            for name, data in entries:
+                z.writestr(name, data)
+        return out
+
+    def restore(self, package, env, *argv):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = m.main(["restore", str(package), "--only", "claude", *argv], env=env)
+        return code, output.getvalue()
+
+    def test_malformed_manifest_is_refused_before_writing(self):
+        good = {"version": 1, "system": "linux", "home": "/h"}
+        bad = ["[]", "not json", {"version": 1}, {**good, "home": 5}, {**good, "projects": []},
+               {**good, "plugins": []}, {**good, "plugins": {"claude": {"plugins": "p"}}},
+               {**good, "plugins": {"claude": {"marketplaces": []}}}, {**good, "skills": ["s"]},
+               {**good, "links": []}, {**good, "vscodeExtensions": [1]}, {**good, "redactions": [{}]},
+               {**good, "reposDir": []}]
+        for manifest in bad:
+            env = self.make_home({})
+            code, output = self.restore(self.package(manifest, [("home/.claude/CLAUDE.md", "x")]), env)
+            self.assertEqual(code, 2, f"{manifest}: {output}")
+            self.assertEqual(list(env.home.iterdir()), [], manifest)
+
+    def test_corrupt_entry_is_reported(self):
+        package = self.package({"version": 1, "system": "linux", "home": "/h"},
+                               [("home/.claude/CLAUDE.md", "content-to-corrupt")])
+        package.write_bytes(package.read_bytes().replace(b"content-to-corrupt", b"content-was-broken"))
+        code, output = self.restore(package, self.make_home({}))
+        self.assertEqual(code, 1, output)
+        self.assertIn("failed", output)
+
+    def test_names_windows_would_alias_are_refused(self):
+        for name in ("home/.claude/skills/synced./x", "home/.claude/skills/synced /x",
+                     "home/.claude/skills/Synced/x", "home/.claude/skills/.TRASH/x",
+                     "home/.codex/skills/.System/x"):
+            self.assertIsNone(m.classify(name), name)
+
+    def test_files_that_hold_access_are_private_on_posix(self):
+        files = ("home/.ssh/config", "home/.npmrc", "home/.claude.json", "home/.claude/CLAUDE.md")
+        package = self.package({"version": 1, "system": "linux", "home": "/h"},
+                               [(name, "{}") for name in files])
+        env = self.make_home({})
+        actions, _ = m.plan_restore(env, package, list(m.CATEGORIES), [])
+        modes = {}
+        with mock.patch.object(m.os, "chmod", side_effect=lambda path, mode: modes.update({Path(path).name: mode})):
+            m.apply_restore(env, actions, self.tmp / "backup")
+        self.assertEqual(modes, {"config": 0o600, ".npmrc": 0o600, ".claude.json": 0o600, ".ssh": 0o700})
+
+    def test_local_marketplace_is_explained(self):
+        manifest = {"plugins": {"claude": {"marketplaces": {"l": r"C:\dev\my market"}}}}
+        run = mock.Mock()
+        done, manual = m.reinstall(self.make_home({}), manifest, ["claude"], True, run=run, which=lambda n: n)
+        run.assert_not_called()
+        self.assertEqual(len(manual), 1)
+        self.assertIn("local marketplace", manual[0])
+        self.assertNotIn("unsafe", manual[0])
+
+
 if __name__ == "__main__":
     unittest.main()
