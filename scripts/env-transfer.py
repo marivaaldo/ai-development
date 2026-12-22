@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -102,6 +103,7 @@ SCAN = {
     "dev": [("home", ".ssh", r"config|known_hosts"), ("home", ".aws", r"config")],
 }
 SINGLE_FILES = {
+    "claude": [("home", ".claude.json")],
     "ai": [("claude-desktop", "claude_desktop_config.json")],
     "dev": [("home", ".gitconfig"), ("home", ".npmrc"), ("vscode", "settings.json"),
             ("vscode", "keybindings.json")],
@@ -117,11 +119,20 @@ def is_dir_link(path):
     return os.path.isdir(path) and (stat.S_ISLNK(info.st_mode) or bool(reparse))
 
 
+def is_broken_link(path):
+    info = os.lstat(path)
+    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return (stat.S_ISLNK(info.st_mode) or bool(reparse)) and not os.path.exists(path)
+
+
 def walk(folder, arcname, skipped):
     """Yields (arcname, path) for the files under a folder, without following folder links."""
     for entry in sorted(os.scandir(folder), key=lambda e: e.name):
         child = f"{arcname}/{entry.name}"
         if is_dir_link(entry.path):
+            continue
+        if is_broken_link(entry.path):
+            skipped.append(child)
             continue
         if entry.is_dir():
             if child in PRUNED:
@@ -435,6 +446,9 @@ def redact_sqlite(path):
 
 def read_item(item):
     """Returns (clean data, keys redacted) for a file about to be packed."""
+    if item.arcname == "home/.claude.json":
+        data = claude_json_subset(json.loads(item.path.read_text(encoding="utf-8-sig")))
+        return redact_bytes(json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"), item.arcname)
     if not item.arcname.endswith(".sqlite"):
         return redact_bytes(item.path.read_bytes(), item.arcname)
     with tempfile.TemporaryDirectory() as folder:
@@ -449,11 +463,96 @@ def read_item(item):
         return copy.read_bytes(), keys
 
 
+# --- what is listed instead of copied ---------------------------------------------------------
+
+CLAUDE_JSON_PROJECT_KEYS = ("allowedTools", "mcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers")
+
+
+def claude_json_subset(data):
+    """The parts of ~/.claude.json that are setup; the rest is the account and the machine's state."""
+    projects = {}
+    for path, project in data.get("projects", {}).items():
+        kept = {k: project[k] for k in CLAUDE_JSON_PROJECT_KEYS if project.get(k)}
+        if kept:
+            projects[path] = kept
+    subset = {}
+    if data.get("mcpServers"):
+        subset["mcpServers"] = data["mcpServers"]
+    if projects:
+        subset["projects"] = projects
+    return subset
+
+
+def read_json(path, report):
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as error:
+        report.errors.append(f"{path}: {error}")
+        return {}
+
+
+def child_names(folder):
+    return sorted(e.name for e in os.scandir(folder) if e.is_dir()) if folder.is_dir() else []
+
+
+def claude_plugins(env, report):
+    folder = env.home / ".claude" / "plugins"
+    marketplaces = {}
+    for name, entry in read_json(folder / "known_marketplaces.json", report).items():
+        source = entry.get("source", {})
+        location = source.get("repo") or source.get("url") or source.get("path")
+        if location:
+            marketplaces[name] = location
+    installed = read_json(folder / "installed_plugins.json", report).get("plugins", {})
+    return {"marketplaces": marketplaces, "plugins": sorted(installed)}
+
+
+def codex_plugins(env):
+    cache = env.home / ".codex" / "plugins" / "cache"
+    return [f"{plugin}@{market}" for market in child_names(cache) for plugin in child_names(cache / market)]
+
+
+def locked_skills(env, report):
+    skills = read_json(env.home / ".agents" / ".skill-lock.json", report).get("skills", {})
+    return [{"name": name, "sourceUrl": entry.get("sourceUrl", "")} for name, entry in sorted(skills.items())]
+
+
+def skill_links(env, report):
+    """Links from ~/.claude/skills into ~/.agents/skills, to be recreated on the destination."""
+    links, folder = {}, env.home / ".claude" / "skills"
+    shared = os.path.realpath(env.home / ".agents" / "skills")
+    if not folder.is_dir():
+        return links
+    for entry in sorted(os.scandir(folder), key=lambda e: e.name):
+        if not is_dir_link(entry.path):
+            continue
+        target = os.path.realpath(entry.path)
+        if os.path.normcase(os.path.dirname(target)) == os.path.normcase(shared):
+            links[f"home/.claude/skills/{entry.name}"] = f"home/.agents/skills/{os.path.basename(target)}"
+        else:
+            report.notes.append(f"skill link not packed, it points outside ~/.agents/skills: {entry.path} -> {target}")
+    return links
+
+
+def vscode_extensions(run, report):
+    try:
+        result = run([shutil.which("code") or "code", "--list-extensions"],
+                     capture_output=True, text=True, timeout=60)
+        if result.returncode == 0:
+            return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    report.notes.append("VS Code extensions not listed: the 'code' command did not run")
+    return []
+
+
 # --- pack ------------------------------------------------------------------------------------
 
-def pack(env, categories, history, output, run=subprocess.run):
+def pack(env, categories, history, output, run=None):
     report = Report()
-    items, report.left_out = collect(env, categories, history)
+    items, left_out = collect(env, categories, history)
     manifest = {
         "version": VERSION,
         "system": env.system,
@@ -461,9 +560,34 @@ def pack(env, categories, history, output, run=subprocess.run):
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "categories": list(categories),
         "history": history,
+        "plugins": {}, "skills": [], "links": {}, "vscodeExtensions": [],
     }
+    if "claude" in categories:
+        manifest["plugins"]["claude"] = claude_plugins(env, report)
+        manifest["links"] = skill_links(env, report)
+    if "codex" in categories:
+        manifest["plugins"]["codex"] = codex_plugins(env)
+    if "ai" in categories:
+        manifest["plugins"]["copilot"] = child_names(env.home / ".copilot" / "installed-plugins")
+    if selected(SHARED, categories):
+        manifest["skills"] = locked_skills(env, report)
+    if "dev" in categories:
+        manifest["vscodeExtensions"] = vscode_extensions(run or subprocess.run, report)
+
+    # Third-party skills are reinstalled from their source instead of copied.
+    listed = tuple(f"home/.agents/skills/{skill['name']}/" for skill in manifest["skills"])
+    report.left_out = []
+    for name in left_out:
+        path = env.home / name
+        if os.path.lexists(path) and is_broken_link(path):
+            report.notes.append(f"broken link, not packed: {path}")
+        else:
+            report.left_out.append(name)
+
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         for item in items:
+            if item.arcname.startswith(listed):
+                continue
             try:
                 data, keys = read_item(item)
             except (OSError, ValueError, sqlite3.Error) as error:

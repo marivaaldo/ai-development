@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -20,6 +22,10 @@ class Base(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name)
+        # No test runs an external program.
+        patcher = mock.patch.object(m.subprocess, "run", side_effect=FileNotFoundError("no program"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def make_home(self, files, system="linux", name="home"):
         home = self.tmp / name
@@ -30,6 +36,15 @@ class Base(unittest.TestCase):
         home.mkdir(parents=True, exist_ok=True)
         appdata = home / "AppData" / "Roaming" if system == "windows" else None
         return m.Env(home, system, appdata)
+
+    def link(self, link, target):
+        """A folder link: a junction on Windows, which needs no privileges, else a symlink."""
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(target, link, target_is_directory=True)
 
     def entries(self, path):
         with zipfile.ZipFile(path) as z:
@@ -165,6 +180,57 @@ class Secrets(Base):
         self.assertEqual(m.restore_secrets(package, existing, name),
                          '{"mcpServers": {"a": {"env": {"TOKEN": "real"}, "args": ["p://u:pw@h"]}}}')
         self.assertEqual(m.restore_secrets(package, "{}", name), package)
+
+
+class Extras(Base):
+    def test_claude_json_drops_account_data(self):
+        data = {"oauthAccount": {"emailAddress": "a@b.c"}, "userID": "u", "mcpServers": {"s": {"command": "x"}},
+                "projects": {"/p": {"allowedTools": ["Bash"], "history": ["h"]}, "/q": {"history": []}}}
+        env = self.make_home({".claude.json": json.dumps(data)})
+        out = self.tmp / "a.zip"
+        m.pack(env, ["claude"], False, out)
+        packed = json.loads(self.entries(out)["home/.claude.json"])
+        self.assertEqual(packed, {"mcpServers": {"s": {"command": "x"}},
+                                  "projects": {"/p": {"allowedTools": ["Bash"]}}})
+
+    def test_plugins_and_skills_are_listed_not_copied(self):
+        env = self.make_home({
+            ".claude/plugins/known_marketplaces.json":
+                json.dumps({"mk": {"source": {"source": "github", "repo": "o/r"}}}),
+            ".claude/plugins/installed_plugins.json": json.dumps({"plugins": {"p@mk": [{}]}}),
+            ".codex/plugins/cache/market/tool/x": "x",
+            ".agents/.skill-lock.json": json.dumps({"skills": {"third": {"sourceUrl": "https://h/r.git"}}}),
+            ".agents/skills/third/SKILL.md": "third",
+            ".agents/skills/mine/SKILL.md": "mine",
+        })
+        self.link(env.home / ".claude" / "skills" / "third", env.home / ".agents" / "skills" / "third")
+        out = self.tmp / "a.zip"
+        m.pack(env, ["claude", "codex"], False, out)
+        names = set(self.entries(out))
+        self.assertIn("home/.agents/skills/mine/SKILL.md", names)
+        self.assertNotIn("home/.agents/skills/third/SKILL.md", names)
+        self.assertNotIn("home/.claude/skills/third/SKILL.md", names)
+        manifest = self.manifest(out)
+        self.assertEqual(manifest["plugins"]["claude"], {"marketplaces": {"mk": "o/r"}, "plugins": ["p@mk"]})
+        self.assertEqual(manifest["plugins"]["codex"], ["tool@market"])
+        self.assertEqual(manifest["skills"], [{"name": "third", "sourceUrl": "https://h/r.git"}])
+        self.assertEqual(manifest["links"], {"home/.claude/skills/third": "home/.agents/skills/third"})
+
+    def test_broken_skill_link_is_reported(self):
+        env = self.make_home({".agents/skills/gone/SKILL.md": "x"})
+        self.link(env.home / ".claude" / "skills" / "gone", env.home / ".agents" / "skills" / "gone")
+        shutil.rmtree(env.home / ".agents" / "skills" / "gone")
+        report = m.pack(env, ["claude"], False, self.tmp / "a.zip")
+        self.assertTrue(any("gone" in note for note in report.notes), report.notes)
+
+    def test_extensions_are_listed_and_missing_code_is_a_note(self):
+        env = self.make_home({})
+        out = self.tmp / "a.zip"
+        report = m.pack(env, ["dev"], False, out)
+        self.assertTrue(any("extensions" in note for note in report.notes))
+        done = mock.Mock(return_value=mock.Mock(returncode=0, stdout="a.b\nc.d\n"))
+        m.pack(env, ["dev"], False, out, run=done)
+        self.assertEqual(self.manifest(out)["vscodeExtensions"], ["a.b", "c.d"])
 
 
 if __name__ == "__main__":
