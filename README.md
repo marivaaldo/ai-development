@@ -47,6 +47,9 @@ Detection is by pattern, so a secret written in free text can be missed: treat t
 
 **Safety.** `restore` copies every file it changes to `~/.env-transfer-backup/`. Close the AI tools first.
 
+The plan shown by `restore` includes the install commands the package asks for; read them before applying, and
+restore only packages you made. Linked folders are reported, not followed.
+
 Per-repository files are not included. Tests: `python -m unittest discover -s scripts/tests`.
 
 ---

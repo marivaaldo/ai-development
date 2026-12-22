@@ -126,26 +126,40 @@ def is_broken_link(path):
     return (stat.S_ISLNK(info.st_mode) or bool(reparse)) and not os.path.exists(path)
 
 
-def walk(folder, arcname, skipped):
+LINKED = " (linked folder, not followed)"
+
+
+def scan(folder, errors):
+    try:
+        return sorted(os.scandir(folder), key=lambda e: e.name)
+    except OSError as error:
+        errors.append(f"{folder}: {error}")
+        return []
+
+
+def walk(folder, arcname, skipped, errors):
     """Yields (arcname, path) for the files under a folder, without following folder links."""
-    for entry in sorted(os.scandir(folder), key=lambda e: e.name):
+    for entry in scan(folder, errors):
         child = f"{arcname}/{entry.name}"
-        if is_dir_link(entry.path):
-            continue
-        if is_broken_link(entry.path):
-            skipped.append(child)
-            continue
-        if entry.is_dir():
-            if child in PRUNED:
-                skipped.append(child + "/")
-            else:
-                yield from walk(entry.path, child, skipped)
-        elif entry.is_file():
-            yield child, Path(entry.path)
+        try:
+            if is_dir_link(entry.path):
+                skipped.append(child + "/" + LINKED)
+            elif is_broken_link(entry.path):
+                skipped.append(child)
+            elif entry.is_dir():
+                if child in PRUNED:
+                    skipped.append(child + "/")
+                else:
+                    yield from walk(entry.path, child, skipped, errors)
+            elif entry.is_file():
+                yield child, Path(entry.path)
+        except OSError as error:
+            errors.append(f"{entry.path}: {error}")
 
 
-def collect(env, categories, history):
+def collect(env, categories, history, errors=None):
     items, left_out = [], []
+    errors = [] if errors is None else errors
 
     def add(arcname, path):
         found = classify(arcname)
@@ -157,6 +171,15 @@ def collect(env, categories, history):
     def shown(arcname):
         return arcname[len("home/"):] if arcname.startswith("home/") else arcname
 
+    def add_folder(path, arcname):
+        if is_dir_link(path):
+            left_out.append(shown(arcname) + "/" + LINKED)
+            return
+        skipped = []
+        for child, file in walk(path, arcname, skipped, errors):
+            add(child, file)
+        left_out.extend(shown(s) for s in skipped)
+
     for key in (*CATEGORIES, SHARED):
         if not selected(key, categories):
             continue
@@ -164,16 +187,12 @@ def collect(env, categories, history):
             base = root_dir(env, root) / folder
             if not base.is_dir():
                 continue
-            for entry in sorted(os.scandir(base), key=lambda e: e.name):
+            for entry in scan(base, errors):
                 arcname = f"{root}/{folder}/{entry.name}"
                 if not re.fullmatch(names, entry.name):
                     left_out.append(shown(arcname) + ("/" if entry.is_dir() else ""))
                 elif entry.is_dir():
-                    if not is_dir_link(entry.path):
-                        skipped = []
-                        for child, path in walk(entry.path, arcname, skipped):
-                            add(child, path)
-                        left_out.extend(shown(s) for s in skipped)
+                    add_folder(entry.path, arcname)
                 else:
                     add(arcname, Path(entry.path))
         for root, name in SINGLE_FILES.get(key, []):
@@ -183,8 +202,7 @@ def collect(env, categories, history):
         for root, name in SINGLE_FOLDERS.get(key, []):
             path = root_dir(env, root) / name
             if path.is_dir():
-                for child, file in walk(path, f"{root}/{name}", []):
-                    add(child, file)
+                add_folder(path, f"{root}/{name}")
     return items, left_out
 
 
@@ -194,11 +212,18 @@ MARKER = "<REDACTED>"
 Secret = namedtuple("Secret", "key start end")
 
 SECRET_NAME = re.compile(
-    r"token|secret|password|passwd|credential|auth(?!or(?!iz))|api[_-]?key|access[_-]?key|private[_-]?key|^key$|_key$",
+    r"token|secret|password|passwd|credential|auth(?!or(?!iz))|api_?key|access_?key|private_?key|^key$|_key$|"
+    r"custom_headers|extraheader|(smtp|_)pass$|^pass$|_pat$",
     re.IGNORECASE)
-# Keys that name how to authenticate, not the secret itself.
-NOT_A_VALUE = re.compile(r"(type|method|mode|provider|helper|url|file|path)$", re.IGNORECASE)
+# Names of limits, or of how and where to authenticate: not the secret itself.
+NOT_A_VALUE = re.compile(r"(type|method|mode|provider|helper|url|file|path|tokens|token_limit|_var)$", re.IGNORECASE)
 REFERENCE = re.compile(r"\$\{[^}]*\}|\$\w+|%\w+%")
+NUMBER_OR_BOOLEAN = re.compile(r"-?\d[\d_.]*|true|false")
+# Blocks of an MCP server whose every value is private.
+SECRET_BLOCKS = ("env", "headers", "http_headers")
+# A value long or mixed enough not to be a word of prose.
+OPAQUE = r"(?=[^\s\"'\\]*\d|[^\s\"'\\]{16})"
+KEY_LINE = r"(?:\\[rn]|\s)+(?:[\w-]+: [^\n\\]*|[A-Za-z0-9+/=]{8,}(?=\\[rn]|[\r\n\"']|$))"
 # Each pattern marks the secret with its last group, or with the whole match.
 FORMATS = [re.compile(p, flags) for p, flags in (
     (re.escape(MARKER), 0),
@@ -206,10 +231,16 @@ FORMATS = [re.compile(p, flags) for p, flags in (
     (r"\bsk-[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[\w-]{30,}", 0),
     (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0),
     (r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}", 0),
-    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
+    (rf"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:{KEY_LINE})+(?:(?:\\[rn]|\s)+-----END [A-Z ]*PRIVATE KEY-----)?", 0),
     (r"[a-z][a-z0-9+.-]*://[^\s/:@\"']*:([^\s/@\"']+)@", re.IGNORECASE),
     (r"\bBearer\s+([\w.~+/=-]{16,})", 0),
-    (r"\b(?:password|pwd)=([^;\s\"'&\\]+)", re.IGNORECASE),
+    (r"\b(?i:password|pwd)=([^;\s\"'&\\()\[\]{}$<>]+)(?=[;&\s\"'\\]|$)", 0),
+    # NAME=value of an environment variable, as in a shell command.
+    (r"\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|_KEY|APIKEY)=[\"']?([^\s\"'`;&|()\[\]{}$<>\\]{4,})", 0),
+    (rf"--?[\w-]*(?i:token|secret|password|api-?key)[= ][\"']?(?!-){OPAQUE}([^\s\"'`;&|()$<>\\]{{6,}})", 0),
+    (rf"(?i:authorization|x-[\w-]*(?:key|token|auth)[\w-]*|api-key)\s*:\s*(?:(?i:bearer|basic|token)\s+)?"
+     rf"{OPAQUE}([^\s\"'\\$<>]{{6,}})", 0),
+    (r"[?&](?i:access_token|token|api_?key|key|secret|password|sig|auth)=([^&\s\"'#$<>\\]{8,})", 0),
 )]
 JSON_TOKEN = re.compile(
     r'(?P<skip>\s+|\ufeff|//[^\n]*|/\*.*?\*/)|(?P<string>"(?:\\.|[^"\\])*")|(?P<punct>[{}\[\]:,])'
@@ -217,19 +248,29 @@ JSON_TOKEN = re.compile(
 
 
 def is_secret_name(name):
+    name = name.replace("-", "_")
     return bool(SECRET_NAME.search(name)) and not NOT_A_VALUE.search(name)
+
+
+USER_CONTENT = re.compile(r"home/\.(claude|codex|agents)/(skills|commands|agents|plans|claude-memory)/|"
+                          r"home/\.claude/projects/")
 
 
 def structure_of(arcname):
     """The syntax whose key names are inspected, or None for free text."""
     name = arcname.rsplit("/", 1)[-1]
-    if name == "keybindings.json" or arcname.startswith("vscode/snippets/"):
+    if name.startswith(".env") or name.endswith(".env"):
+        return "ini"
+    # The user's own content: a key called "auth" or "key" there is rarely a secret.
+    if name == "keybindings.json" or arcname.startswith("vscode/snippets/") or USER_CONTENT.match(arcname):
         return None
     if name.endswith(".json"):
         return "json"
     if name.endswith((".yaml", ".yml")) or name == "config.ts":
         return "yaml"
-    if name.endswith(".toml") or name in (".gitconfig", ".npmrc") or arcname.endswith(".aws/config"):
+    if name.endswith(".toml"):
+        return "toml"
+    if name in (".gitconfig", ".npmrc") or arcname.endswith(".aws/config"):
         return "ini"
     return None
 
@@ -290,71 +331,240 @@ def json_strings(text):
     return found
 
 
+TOML_TOKEN = re.compile(
+    r'(?P<skip>[ \t\r\ufeff]+|#[^\n]*)|(?P<string>"""(?:\\.|[^\\])*?"""|' + r"""'{3}.*?'{3}|"(?:\\.|[^"\\\n])*"|'[^'\n]*')"""
+    r'|(?P<newline>\n)|(?P<punct>[\[\]{}=,])|(?P<bare>[^\s\[\]{}=,#"\']+)', re.DOTALL)
+
+
+def toml_strings(text):
+    """Yields (key path, start, end) for every string value of a TOML document."""
+    tokens, position = [], 0
+    while position < len(text):
+        match = TOML_TOKEN.match(text, position)
+        if not match:
+            raise ValueError(f"invalid TOML at character {position}")
+        if match.lastgroup != "skip":
+            tokens.append((match.lastgroup, match.group(), match.start(), match.end()))
+        position = match.end()
+    tokens.append(("newline", "\n", position, position))
+    found, index, section, tables = [], 0, (), {}
+
+    def take():
+        nonlocal index
+        if index >= len(tokens):
+            raise ValueError("unexpected end of TOML")
+        index += 1
+        return tokens[index - 1]
+
+    def key_until(stop):
+        parts = []
+        while True:
+            kind, raw, start, _ = take()
+            if raw == stop:
+                return tuple(parts)
+            if kind == "string":
+                parts.append(raw[1:-1])
+            elif kind == "bare":
+                parts.extend(p for p in raw.split(".") if p)
+            else:
+                raise ValueError(f"invalid TOML key at character {start}")
+
+    def value(path):
+        kind, raw, start, end = take()
+        if kind == "string":
+            quotes = 3 if raw[:3] in ('"""', "'" * 3) else 1
+            found.append((path, start + quotes, end - quotes))
+        elif raw == "[":
+            position_in_list = 0
+            while True:
+                while tokens[index][0] == "newline" or tokens[index][1] == ",":
+                    take()
+                if tokens[index][1] == "]":
+                    take()
+                    return
+                value(path + (position_in_list,))
+                position_in_list += 1
+        elif raw == "{":
+            while True:
+                while tokens[index][0] == "newline" or tokens[index][1] == ",":
+                    take()
+                if tokens[index][1] == "}":
+                    take()
+                    return
+                value(path + key_until("="))
+        elif kind != "bare":
+            raise ValueError(f"invalid TOML value at character {start}")
+        else:
+            while tokens[index][0] == "bare":
+                take()
+
+    while index < len(tokens):
+        kind, raw, _, _ = tokens[index]
+        if kind == "newline":
+            take()
+        elif raw == "[":
+            take()
+            array = tokens[index][1] == "["
+            if array:
+                take()
+            section = key_until("]")
+            if array:
+                take()
+                tables[section] = tables.get(section, -1) + 1
+                section += (tables[section],)
+        else:
+            value(section + key_until("="))
+    return found
+
+
 def in_secret_block(path):
     """True under an MCP server's env or headers."""
     for position, part in enumerate(path):
         if part in ("mcpServers", "mcp_servers"):
-            return any(p in ("env", "headers") for p in path[position + 1:])
+            return any(p in SECRET_BLOCKS for p in path[position + 1:-1])
     return False
 
 
-def json_secrets(text):
-    spans, containers = [], []
-    previous = {}
-    for path, start, end in json_strings(text):
+def secret_part(value, path, flag):
+    """Where in a value the secret starts, judging by its key and the flag before it; None if there is none."""
+    if not value or value == MARKER or REFERENCE.fullmatch(value):
+        return None
+    names = [p for p in path if isinstance(p, str)]
+    name = names[-1] if names else ""
+    if names and is_secret_name(name):
+        return 0
+    if in_secret_block(path) and not NUMBER_OR_BOOLEAN.fullmatch(value):
+        return 0
+    if flag and re.fullmatch(r"--?[\w-]+", flag):
+        if is_secret_name(flag.lstrip("-")):
+            return 0
+        header = re.match(r"([\w-]+):\s*", value)
+        if flag in ("-H", "--header") and header and is_secret_name(header.group(1)):
+            return header.end()
+    inline = re.match(r"(--?[\w-]+|[A-Z][A-Z0-9_]*)=", value)
+    if inline and is_secret_name(inline.group(1).lstrip("-")) and len(value) > inline.end():
+        return inline.end()
+    return None
+
+
+def list_names(text, strings):
+    """Names list entries by their "name", so that a reordered list keeps each secret with its owner."""
+    names = {path[:-1]: text[start:end] for path, start, end in strings
+             if len(path) > 1 and path[-1] == "name" and isinstance(path[-2], int)}
+
+    def label(path):
+        return ".".join(f"[{names[path[:i + 1]]}]" if isinstance(part, int) and path[:i + 1] in names else str(part)
+                        for i, part in enumerate(path))
+
+    return label
+
+
+def value_secrets(text, strings):
+    spans, containers, previous = [], [], {}
+    label = list_names(text, strings)
+    for path, start, end in strings:
         value = text[start:end]
-        key = ".".join(str(p) for p in path)
+        key = label(path)
         containers.append((key, start, end))
-        names = [p for p in path if isinstance(p, str)]
         flag = None
         if path and isinstance(path[-1], int):
             flag = previous.get(path[:-1])
             previous[path[:-1]] = value
-        if not value or REFERENCE.fullmatch(value):
-            continue
-        inline = re.match(r"(--?[\w-]+)=", value)
-        if (names and is_secret_name(names[-1])) or in_secret_block(path) or (
-                flag and flag.startswith("-") and "=" not in flag and is_secret_name(flag)):
-            spans.append((key, start, end))
-        elif inline and is_secret_name(inline.group(1)):
-            spans.append((key, start + inline.end(), end))
+        offset = secret_part(value, path, flag)
+        if offset is not None:
+            spans.append((key, start + offset, end))
     return spans, containers
 
 
+def scalar_span(value, syntax):
+    """(start, end) of the value within the rest of a line: inside its quotes, without a trailing comment."""
+    quoted = re.match(r"""(["'])((?:\\.|(?!\1).)*)\1""", value)
+    if quoted:
+        return quoted.start(2), quoted.end(2)
+    comment = re.search(r"\s+#" if syntax == "yaml" else r"\s+[#;]\s", value)
+    return 0, len(value[:comment.start()] if comment else value.rstrip(", \t"))
+
+
 def line_secrets(text, syntax):
+    """Key names of YAML, INI and .env files, line by line."""
     separator = ":" if syntax == "yaml" else "="
-    assignment = re.compile(r"^(\s*(?:-\s+)?)([^\s#;\[" + separator + r"][^" + separator + r"]*?)\s*"
-                            + separator + r"\s*(.*?),?\s*$")
+    assignment = re.compile(r"^(\s*(?:-\s+)?)(?:export\s+)?([^\s#;\[" + separator + r"-][^" + separator
+                            + r"]*?|--?[\w-]+(?==))\s*" + separator + r"(?:\s+|(?<==))?(.*?)\s*$")
+    lines = text.splitlines(keepends=True)
     spans, containers, section, stack, offset = [], [], "", [], 0
-    for line in text.splitlines(keepends=True):
+    flags, scalar_indent = {}, None
+
+    def add(path, start, value, flag=None):
+        first, last = scalar_span(value, syntax)
+        inner = value[first:last]
+        key = ".".join(path)
+        containers.append((key, start + first, start + last))
+        quoted = first > 0
+        if not quoted and NUMBER_OR_BOOLEAN.fullmatch(inner):
+            return
+        where = secret_part(inner, tuple(path), flag)
+        if where is not None:
+            spans.append((key, start + first + where, start + last))
+
+    def item_label(number, dash):
+        """The "name" of the list entry that starts on this line, or its position."""
+        for following in lines[number:]:
+            stripped = following.strip()
+            indent = len(following) - len(following.lstrip())
+            if following is not lines[number] and stripped and indent <= dash:
+                break
+            name = re.match(r"\s*(?:-\s+)?name:\s*[\"']?([^\"'#\r\n]+?)[\"']?\s*$", following)
+            if name:
+                return name.group(1)
+        return str(number)
+
+    for number, line in enumerate(lines):
         content = line.rstrip("\r\n")
+        indent = len(content) - len(content.lstrip())
+        if scalar_indent:
+            limit, path = scalar_indent
+            if not content.strip():
+                offset += len(line)
+                continue
+            if indent > limit:
+                spans.append((".".join(path), offset + indent, offset + len(content)))
+                offset += len(line)
+                continue
+            scalar_indent = None
         header = re.match(r"^\s*\[+(.*?)\]+\s*$", content)
+        dash = re.match(r"^(\s*)-\s+", content)
+        if syntax == "yaml" and dash:
+            column = len(dash.group(1))
+            while stack and (stack[-1][0] > column or (stack[-1][0] == column and stack[-1][1].startswith("["))):
+                stack.pop()
+            stack.append((column, f"[{item_label(number, column)}]"))
         match = assignment.match(content)
         if syntax == "ini" and header:
             section = header.group(1)
         elif match:
-            indent, name = len(match.group(1)), match.group(2).strip("\"'")
+            column, name = len(match.group(1)), match.group(2).strip("\"'")
             if syntax == "yaml":
-                while stack and stack[-1][0] >= indent:
+                while stack and stack[-1][0] >= column:
                     stack.pop()
-                parents = [s[1] for s in stack]
-                stack.append((indent, name))
+                path = [s[1] for s in stack] + [name]
+                stack.append((column, name))
             else:
-                parents = section.split(".") if section else []
-            key = ".".join(parents + [name])
-            start, end = offset + match.start(3), offset + match.end(3)
-            value = text[start:end]
-            if value[:1] == "{" and name in ("env", "headers"):
-                for inner in re.finditer(r"([\w.-]+|\"[^\"]*\")\s*[=:]\s*([\"'])(.*?)\2", value):
-                    spans.append((f"{key}.{inner.group(1)}", start + inner.start(3), start + inner.end(3)))
-            else:
-                if len(value) > 1 and value[0] in "\"'" and value[-1] == value[0]:
-                    start, end, value = start + 1, end - 1, value[1:-1]
-                containers.append((key, start, end))
-                block = any(p in ("env", "headers") for p in parents) and any("mcp" in p.lower() for p in parents)
-                if value and not REFERENCE.fullmatch(value) and value not in ("true", "false") \
-                        and (is_secret_name(name) or block):
-                    spans.append((key, start, end))
+                path = (section.split(".") if section else []) + [name]
+            value, start = match.group(3), offset + match.start(3)
+            if syntax == "yaml" and re.fullmatch(r"[|>][+-]?", value):
+                if is_secret_name(name) or in_secret_block(tuple(path)):
+                    scalar_indent = (column, path)
+            elif syntax == "yaml" and value.startswith("["):
+                previous = None
+                for element in re.finditer(r"[^\[\],\s][^\[\],]*", value):
+                    add(path + ["list"], start + element.start(), element.group().rstrip(), previous)
+                    previous = element.group().strip().strip("\"'")
+            elif value:
+                add(path, start, value)
+        elif syntax == "yaml" and dash:
+            value = content[dash.end():]
+            add([s[1] for s in stack], offset + dash.end(), value, flags.get(dash.group(1)))
+            flags[dash.group(1)] = value.strip().strip("\"'")
         offset += len(line)
     return spans, containers
 
@@ -362,8 +572,9 @@ def line_secrets(text, syntax):
 def find_secrets(text, arcname):
     syntax = structure_of(arcname)
     spans, containers = [], []
-    if syntax == "json":
-        spans, containers = json_secrets(text)
+    if syntax in ("json", "toml"):
+        strings = json_strings(text) if syntax == "json" else toml_strings(text)
+        spans, containers = value_secrets(text, strings)
     elif syntax:
         spans, containers = line_secrets(text, syntax)
     for pattern in FORMATS:
@@ -582,20 +793,23 @@ def rewrite_paths(text, mappings, system):
         if is_windows_path(old):
             prefix = f"(?i:{prefix})"
         prefixes.append(f"(?P<m{index}>{prefix})")
-    pattern = re.compile(r"(?<![\w.-])(?:" + "|".join(prefixes) + r")(?![\w-]|\.\w)"
-                         + f"(?P<rest>(?:{SEPARATOR}{COMPONENT})*)")
-
-    def replace(match):
+    pattern = re.compile(r"(?<![\w.-])(?:" + "|".join(prefixes) + r")(?![\w-]|\.\w)")
+    pieces, done = [], 0
+    for match in pattern.finditer(text):
+        if match.start() < done:
+            continue
         index = next(i for i in range(len(ordered)) if match.group(f"m{i}") is not None)
         old, new = ordered[index]
         found = match.group(0)
-        separator = "/"
-        if system == "windows" and is_windows_path(old):
-            separator = "\\\\" if "\\\\" in found else "\\" if "\\" in found else "/"
-        parts = split_path(new) + [p for p in re.split(SEPARATOR, match.group("rest")) if p]
-        return separator.join(parts)
-
-    return pattern.sub(replace, text)
+        style = "\\\\" if "\\\\" in found else "\\" if "\\" in found else "/"
+        separators = "/" if style == "/" else f"(?:{re.escape(style)}|/)"
+        rest = re.compile(f"(?:{separators}{COMPONENT})*").match(text, match.end())
+        end = rest.end()
+        separator = style if system == "windows" and is_windows_path(old) else "/"
+        parts = split_path(new) + [p for p in re.split(SEPARATOR, rest.group()) if p]
+        pieces += [text[done:match.start()], separator.join(parts)]
+        done = end
+    return "".join(pieces) + text[done:]
 
 
 def transcript_cwd(folder):
@@ -639,7 +853,7 @@ def common_parent(paths):
 
 def pack(env, categories, history, output, run=None):
     report = Report()
-    items, left_out = collect(env, categories, history)
+    items, left_out = collect(env, categories, history, report.errors)
     manifest = {
         "version": VERSION,
         "system": env.system,
@@ -671,6 +885,8 @@ def pack(env, categories, history, output, run=None):
     listed = tuple(f"home/.agents/skills/{skill['name']}/" for skill in manifest["skills"])
     report.left_out = []
     for name in left_out:
+        if f"home/{name[:-len(LINKED) - 1]}" in manifest["links"]:
+            continue
         path = env.home / name
         if os.path.lexists(path) and is_broken_link(path):
             report.notes.append(f"broken link, not packed: {path}")
@@ -683,10 +899,13 @@ def pack(env, categories, history, output, run=None):
                 continue
             try:
                 data, keys = read_item(item)
+                entry = zipfile.ZipInfo(item.arcname, datetime.now().timetuple()[:6])
+                entry.compress_type = zipfile.ZIP_DEFLATED
+                entry.external_attr = (os.stat(item.path).st_mode & 0o777) << 16
+                archive.writestr(entry, data)
             except (OSError, ValueError, sqlite3.Error) as error:
                 report.errors.append(f"{item.path}: {error}")
                 continue
-            archive.writestr(item.arcname, data)
             report.files.append(item.arcname)
             report.redactions.extend((item.arcname, key) for key in keys)
         manifest["redactions"] = [{"file": f, "key": k} for f, k in report.redactions]
@@ -696,7 +915,7 @@ def pack(env, categories, history, output, run=None):
 
 # --- restore ---------------------------------------------------------------------------------
 
-Action = namedtuple("Action", "arcname dest data exists changed missing")
+Action = namedtuple("Action", "arcname dest data exists changed missing executable")
 
 # Files whose paths are rewritten. Instructions and memories are the user's text and stay as they are.
 CONFIGS = re.compile(r"home/(\.claude\.json|\.claude/settings\.json|\.codex/config\.toml|\.gemini/settings\.json|"
@@ -811,9 +1030,10 @@ def unmapped_paths(arcname, data, env):
 
 def plan_restore(env, zip_path, categories, mappings):
     manifest = read_manifest(zip_path)
-    actions, notes = [], []
+    actions, notes, destinations = [], [], set()
     with zipfile.ZipFile(zip_path) as archive:
-        for arcname in archive.namelist():
+        for entry in archive.infolist():
+            arcname = entry.filename
             if arcname == "manifest.json":
                 continue
             found = classify(arcname)
@@ -823,16 +1043,23 @@ def plan_restore(env, zip_path, categories, mappings):
             if not selected(found[0], categories):
                 continue
             dest = destination(env, arcname, manifest, mappings)
+            # Windows and macOS ignore case, so two spellings are one file there.
+            identity = str(dest) if env.system == "linux" else str(dest).casefold()
+            if identity in destinations:
+                notes.append(f"refused, a second entry for the same file: {arcname}")
+                continue
+            destinations.add(identity)
             try:
                 existing = dest.read_bytes() if dest.exists() else None
-                data = adapt(arcname, archive.read(arcname), existing, env, manifest, mappings)
+                data = adapt(arcname, archive.read(entry), existing, env, manifest, mappings)
             except (OSError, ValueError) as error:
                 notes.append(f"failed: {dest}: {error}")
                 continue
             if CONFIGS.fullmatch(arcname):
                 notes.extend(unmapped_paths(arcname, data, env))
             actions.append(Action(arcname, dest, data, existing is not None, data != existing,
-                                  missing_secrets(arcname, data, manifest)))
+                                  missing_secrets(arcname, data, manifest),
+                                  bool((entry.external_attr >> 16) & 0o100)))
     return actions, notes
 
 
@@ -856,6 +1083,8 @@ def apply_restore(env, actions, backup_dir):
                 path.unlink(missing_ok=True)
             action.dest.parent.mkdir(parents=True, exist_ok=True)
             action.dest.write_bytes(action.data)
+            if action.executable and env.system != "windows":
+                os.chmod(action.dest, os.stat(action.dest).st_mode | 0o100)
         except OSError as error:
             report.errors.append(f"{action.dest}: {error}")
             continue
@@ -1078,6 +1307,9 @@ def run_restore(args, env, input_fn):
     section("To overwrite (a backup is kept)", [str(a.dest) for a in changes if a.exists])
     section("To create", [str(a.dest) for a in changes if not a.exists])
     section("Notes", notes)
+    section("Commands from the package, to install what it lists" + (" (by hand)" if args.no_install else ""),
+            [" ".join(command) if all(SAFE_VALUE.fullmatch(v) for v in values) else f"refused: {values!r}"
+             for command, values in install_commands(manifest, categories)])
     print(f"\n{len(actions) - len(changes)} files are already up to date.")
     if args.dry_run:
         return 0

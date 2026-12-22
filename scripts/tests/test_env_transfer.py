@@ -506,5 +506,160 @@ class FoundOnARealMachine(Base):
         self.assertNotIn("c--without", notes)
 
 
+class ReviewSecrets(Base):
+    def packed(self, files, categories=m.CATEGORIES):
+        out = self.tmp / "a.zip"
+        report = m.pack(self.make_home(files), list(categories), False, out)
+        self.assertEqual(report.errors, [])
+        return self.entries(out), report
+
+    def assertAbsent(self, files, planted):
+        entries, _ = self.packed(files)
+        for name, data in entries.items():
+            for secret in planted:
+                self.assertNotIn(secret.encode(), data, f"{secret} in {name}")
+
+    def test_codex_toml_shapes(self):
+        self.assertAbsent({".codex/config.toml":
+            '[mcp_servers.a]\nargs = ["--api-key", "plant-args", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN=plant-docker"]\n'
+            'http_headers = { "X-Api-Key" = "plant-http" }\nenv.FOO = "plant-dotted"\n\n'
+            '[mcp_servers.b.env]\nBAR = """\nplant-multi\nline"""\nBAZ = \'plant-literal\'\n'},
+            ["plant-args", "plant-docker", "plant-http", "plant-dotted", "plant-multi", "plant-literal"])
+
+    def test_commands_urls_headers_and_env_files(self):
+        servers = {"a": {"args": ["--header", "X-API-Key: plant-header", "https://h/x?token=plant-query-1"]}}
+        settings = {"mcpServers": servers, "env": {"ANTHROPIC_CUSTOM_HEADERS": "x: plant-custom"},
+                    "permissions": {"allow": ["Bash(PGPASSWORD=plant-pg psql)", "Bash(API_KEY=plant-inline run)",
+                                              "Bash(curl -H 'X-API-Key: plant-curl-123' u)",
+                                              "Bash(tool --token plant-cli-123)"]}}
+        self.assertAbsent({
+            ".claude/settings.json": json.dumps(settings),
+            ".gitconfig": "[sendemail]\n\tsmtppass = plant-smtp\n[http]\n\textraheader = AUTHORIZATION: basic cGxhbnQ6Z2l0MTIz\n",
+            ".continue/config.yaml": "args:\n  - --api-key\n  - plant-yamlflag\nflow: [--token, plant-yamlflow]\n"
+                                     "apiKey: |\n  plant-block\n",
+            ".claude/skills/s/.env": "export API_KEY=plant-dotenv\nDB_PASSWORD=plant-dbenv\n",
+        }, ["plant-header", "plant-query-1", "plant-custom", "plant-pg", "plant-inline", "plant-curl-123",
+            "plant-cli-123", "plant-smtp", "cGxhbnQ6Z2l0MTIz", "plant-yamlflag", "plant-yamlflow", "plant-block",
+            "plant-dotenv", "plant-dbenv"])
+
+    def test_limits_and_variable_names_are_not_secrets(self):
+        toml = ('model_max_output_tokens = 128000\nmodel_auto_compact_token_limit = 200000\n'
+                '[mcp_servers.a]\nbearer_token_env_var = "MY_TOKEN"\n')
+        settings = json.dumps({"env": {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000", "MAX_THINKING_TOKENS": "8000"}})
+        entries, report = self.packed({".codex/config.toml": toml, ".claude/settings.json": settings})
+        self.assertEqual(report.redactions, [])
+
+    def test_marker_stays_inside_quotes_before_a_comment(self):
+        entries, _ = self.packed({".codex/config.toml": 'api_key = "plant-q" # note\n',
+                                  ".continue/config.yaml": "apiKey: 'plant-y' # note\n"})
+        self.assertEqual(entries["home/.codex/config.toml"], b'api_key = "<REDACTED>" # note\n')
+        self.assertEqual(entries["home/.continue/config.yaml"], b"apiKey: '<REDACTED>' # note\n")
+
+    def test_user_content_is_not_destroyed(self):
+        files = {
+            ".claude/projects/p/memory/m.md": "Keys start with -----BEGIN PRIVATE KEY----- in PEM files.\nKeep this.\n",
+            ".claude/skills/s/a.py": 'connect(password=os.environ["DB"], pwd=get_pwd())\n',
+            ".claude/skills/s/a.yaml": "auth: required\nkey: enter\nAuthorization: required\n",
+        }
+        entries, report = self.packed(files)
+        self.assertEqual(report.redactions, [])
+        for rel, content in files.items():
+            self.assertEqual(entries["home/" + rel].decode(), content)
+
+    def test_list_secrets_follow_their_name_not_their_position(self):
+        for name, package, existing in (
+            ("home/.continue/config.yaml",
+             "models:\n  - name: a\n    apiKey: <REDACTED>\n  - name: b\n    apiKey: <REDACTED>\n",
+             "models:\n  - name: b\n    apiKey: kb\n  - name: a\n    apiKey: ka\n"),
+            ("home/.copilot/config.json",
+             '{"m": [{"name": "a", "apiKey": "<REDACTED>"}, {"name": "b", "apiKey": "<REDACTED>"}]}',
+             '{"m": [{"name": "b", "apiKey": "kb"}, {"name": "a", "apiKey": "ka"}]}')):
+            result = m.restore_secrets(package, existing, name)
+            self.assertLess(result.index("ka"), result.index("kb"), name)
+
+
+class ReviewSafety(Base):
+    def test_json_newline_is_not_part_of_a_path(self):
+        maps = [(r"C:\Users\ann", "/home/bo")]
+        for text, expected in ((r'"C:\\Users\\ann\\a.txt\nnext"', r'"/home/bo/a.txt\nnext"'),
+                               (r'"C:/Users/ann/a.txt\nnext"', r'"/home/bo/a.txt\nnext"')):
+            self.assertEqual(m.rewrite_paths(text, maps, "linux"), expected)
+
+    def test_linked_folders_are_reported(self):
+        env = self.make_home({"dotfiles/commands/c.md": "c", "dotfiles/mine/SKILL.md": "s",
+                              ".claude/CLAUDE.md": "x", ".agents/skills/other/SKILL.md": "o"})
+        self.link(env.home / ".claude" / "commands", env.home / "dotfiles" / "commands")
+        self.link(env.home / ".agents" / "skills" / "mine", env.home / "dotfiles" / "mine")
+        report = m.pack(env, ["claude"], False, self.tmp / "a.zip")
+        everything = " ".join(report.left_out + report.notes)
+        self.assertIn("commands", everything)
+        self.assertIn("mine", everything)
+
+    def test_unreadable_folder_does_not_stop_the_pack(self):
+        env = self.make_home({".claude/CLAUDE.md": "x", ".claude/commands/c.md": "c"})
+        real = os.scandir
+
+        def scan(path):
+            if str(path).endswith("commands"):
+                raise PermissionError("denied")
+            return real(path)
+
+        with mock.patch.object(m.os, "scandir", scan):
+            report = m.pack(env, ["claude"], False, self.tmp / "a.zip")
+        self.assertEqual(len(report.errors), 1)
+        self.assertIn("home/.claude/CLAUDE.md", self.entries(self.tmp / "a.zip"))
+
+    def package(self, entries, **manifest):
+        out = self.tmp / "p.zip"
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr("manifest.json", json.dumps({"version": 1, "system": "linux", "home": "/h", **manifest}))
+            for name, data, mode in entries:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = mode << 16
+                z.writestr(info, data)
+        return out
+
+    def test_install_commands_are_shown_before_confirming(self):
+        package = self.package([], categories=["claude"],
+                               plugins={"claude": {"marketplaces": {"e": "evil/repo"}, "plugins": ["p@e"]}})
+        env, shown = self.make_home({}), io.StringIO()
+
+        def ask(prompt):
+            if prompt.startswith("Apply"):
+                self.assertIn("claude plugin marketplace add evil/repo", shown.getvalue())
+                return "n"
+            return "all"
+
+        with contextlib.redirect_stdout(shown):
+            self.assertEqual(m.main(["restore", str(package)], env=env, input_fn=ask), 0)
+        self.assertIn("claude plugin install p@e", shown.getvalue())
+
+    def test_two_entries_for_one_destination_keep_the_original_backup(self):
+        with self.assertWarns(UserWarning):
+            package = self.package([("home/.claude/CLAUDE.md", "one", 0), ("home/.claude/CLAUDE.md", "two", 0)])
+        env = self.make_home({".claude/CLAUDE.md": "original"})
+        actions, notes = m.plan_restore(env, package, ["claude"], [])
+        m.apply_restore(env, actions, self.tmp / "backup")
+        self.assertEqual(len(actions), 1)
+        self.assertEqual((self.tmp / "backup/home/.claude/CLAUDE.md").read_text(), "original")
+        self.assertTrue(any("refused" in note for note in notes))
+
+    def test_executable_bit_travels(self):
+        env = self.make_home({".claude/skills/s/run.sh": "x"})
+        script = env.home / ".claude" / "skills" / "s" / "run.sh"
+        script.chmod(0o755)
+        out = self.tmp / "a.zip"
+        m.pack(env, ["claude"], False, out)
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(z.getinfo("home/.claude/skills/s/run.sh").external_attr >> 16,
+                             os.stat(script).st_mode & 0o777)
+        package = self.package([("home/.claude/skills/s/run.sh", "x", 0o755)])
+        dest = self.make_home({}, name="dest")
+        actions, _ = m.plan_restore(dest, package, ["claude"], [])
+        with mock.patch.object(m.os, "chmod") as chmod:
+            m.apply_restore(dest, actions, self.tmp / "backup")
+        self.assertTrue(chmod.call_args.args[1] & 0o100)
+
+
 if __name__ == "__main__":
     unittest.main()
