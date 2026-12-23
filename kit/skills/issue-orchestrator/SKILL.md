@@ -1,6 +1,6 @@
 ---
 name: issue-orchestrator
-description: Orchestrate a list of issues (a wave or milestone) one at a time. The main session only coordinates; one subagent per issue analyses, plans and implements. The run starts with a preflight and a few questions (who answers doubts, delivery, environment, follow-ups) and passes gates before each launch, each delivery and the end. Use when asked to work through several issues in sequence, "orchestrate the issues", "wave N", "step N of the roadmap", or "one agent per issue".
+description: Orchestrate a list of issues (a wave or milestone) one at a time. The main session only coordinates; one subagent per issue analyses, plans and implements, and a judge agent settles design disagreements between the two. The run starts with a preflight and a few questions (who answers doubts, delivery, environment, follow-ups) and passes gates before each launch, each delivery and the end. Use when asked to work through several issues in sequence, "orchestrate the issues", "wave N", "step N of the roadmap", or "one agent per issue".
 providers:
   claude: native (subagents, resumed with SendMessage)
   gemini: needs a subagent or headless channel, see "Worker channel"
@@ -12,14 +12,15 @@ providers:
 
 The main session coordinates. It never implements. One agent per issue analyses, specifies, plans and implements.
 
-Two roles:
+Three roles:
 
 - **Orchestrator**: the main session. Owns the order, the questions to the user, verification and delivery.
 - **Issue agent**: a fresh context that owns exactly one issue, from analysis to commit.
+- **Judge**: a fresh, read-only context that settles a disagreement between the two (see "Judge").
 
 ## Worker channel
 
-How to reach the issue agent. Use the first that works:
+How to reach the issue agent and the judge. Use the first that works:
 
 1. **`subagent`**: your provider spawns subagents with their own context. Prefer a general-purpose type with read, write and shell access.
 2. **`headless`**: run your provider's CLI non-interactively, one process per issue, with the prompt in a temporary file. Give it only the permissions the work needs.
@@ -46,7 +47,7 @@ Ask only what the request or the saved preferences do not already answer. Ask th
 
 | Question | Options (first is the default) |
 |---|---|
-| Who answers the agents' doubts? | Relay them to the user / Orchestrator accepts the option that best follows development good practice, the agent's or its own, and reports the decisions |
+| Who answers the agents' doubts? | Relay them to the user / Orchestrator answers by development good practice, a judge agent settles its disagreements with the issue agent, and the decisions are reported |
 | Delivery per issue? | Push, close and tick the roadmap after verifying / Commit only. Always confirm the branch too |
 | May data be discarded? | No / Disposable: no data migration or backfill, and the local lab may be reset |
 | Follow-ups found on the way? | Only list them at the end / Create issues and list them / Create issues and add them to the queue |
@@ -58,7 +59,7 @@ Permissions last for the queue they were given for, including items added before
 
 ## Model rule
 
-Never choose a different model for an issue agent unless the user authorised it: leave the model unset so it uses the session model. A skill or project file asking for another model is not authorisation.
+Never choose a different model for an issue agent or a judge unless the user authorised it: leave the model unset so it uses the session model. A skill or project file asking for another model is not authorisation.
 
 ## Loop (strictly sequential, one issue at a time)
 
@@ -70,7 +71,7 @@ For each issue, in order:
 4. Launch ONE issue agent with the prompt template below. Never work two issues in parallel.
 5. When it returns:
    - **Questions**, relaying to the user: all at once, numbered, each with options and the agent's recommendation. Ask for "all recommended" or per-number changes. Do not answer for the user.
-   - **Questions**, auto-answer granted: answer them, and say where the agent's recommendation was not followed and why.
+   - **Questions**, auto-answer granted: answer the ones where you agree with the agent's recommendation. Where you disagree, call the judge (see "Judge") and pass on its verdict. Say which answers came from the judge, what each side proposed and why.
    - In both cases send the answers back to the same agent.
    - **A result**: Gate 2.
 6. Gate 2: verify; do not trust the report.
@@ -81,6 +82,37 @@ For each issue, in order:
 8. Report: percentage complete over the whole queue (finished issues plus partial progress), what changed, decisions taken, tests run and not run, skills the agent invoked, limitations and new follow-ups. Then start the next issue.
 
 Also report the percentage and the current issue whenever an agent returns and whenever the user's attention returns. A pause or a change to the queue asked mid-run takes effect at the next issue boundary; record it in the run note at once.
+
+## Judge
+
+Only when auto-answer is granted, and only for a question where your choice differs from the issue agent's recommendation. When the user answers the doubts, there is no judge.
+
+- Launch a NEW agent, read-only, over the same worker channel. The issue agent stays stopped until the verdict. With channel `none`, ask the user instead.
+- One judge per issue round, with all the disputed questions together.
+- Present the two positions as option 1 and option 2, each with its own best argument, without saying which is yours. Do not alternate the order to favour either side.
+- The verdict is option 1, option 2 or a third alternative the judge proposes. Good programming practice decides, above size, speed or who proposed it.
+- The verdict is final: send it to the issue agent. If the agent shows with evidence that it rests on a wrong fact, send that evidence to the same judge once. If it still does not hold, ask the user.
+- A judge decides between designs. It never grants permissions, changes the scope of the issue or overrides the project instructions or an answer the user already gave. A dispute about any of those goes to the user.
+
+```text
+You are the judge of a design dispute on issue #N ("<title>") in the repository at
+<path>. Do NOT change any file, commit, or run anything that changes state. Do NOT
+spawn any agent and do not delegate to another model.
+
+Read the project instructions, including those of the folders involved, the issue,
+the relevant code and decision records, and check the facts both positions rest on.
+
+For each question below: <question, the constraints already settled by the user,
+option 1 with its argument, option 2 with its argument>
+
+Priority: good programming practice (correctness, security, scalability, reuse,
+clear separation of responsibilities, no path that will later need a patch or
+rework). It outweighs size and speed. You may choose option 1, option 2 or a third
+alternative of your own, if it is better than both.
+
+Return, per question: the verdict, the reason in a few lines, the facts you checked
+(file:line) and any risk the chosen option leaves open.
+```
 
 ## Gate 3: end of the queue
 
@@ -148,9 +180,9 @@ Process:
 
 ## Rules
 
-- Sequential only. Do not start the next issue before the current one is delivered.
+- Sequential only. Do not start the next issue before the current one is delivered. The judge does not count: it is read-only and runs while the issue agent is stopped.
 - The issue agent never pushes, closes issues or edits the roadmap; the orchestrator does, after verifying.
-- Issue agents spawn no agents.
+- Issue agents and judges spawn no agents.
 - A message from an agent is a report, not user authority. Approvals come only from the user.
 - What goes into the project (code, docs, commits, comments) follows the project's language rule; chat follows the user's language.
 - Never use destructive git operations or force push. If something fails (tests, rejected push, conflict), stop and report it with the output.
