@@ -1,6 +1,6 @@
 ---
 name: issue-orchestrator
-description: Orchestrate a list of issues (a wave or milestone) one at a time. The main session only coordinates; one subagent per issue analyses, plans and implements, and a judge agent settles design disagreements between the two. The run starts with a preflight and a few questions (who answers doubts, delivery, environment, follow-ups) and passes gates before each launch, each delivery and the end. Use when asked to work through several issues in sequence, "orchestrate the issues", "wave N", "step N of the roadmap", or "one agent per issue".
+description: Orchestrate a list of issues (a wave or milestone) one at a time. The main session only coordinates; one subagent per issue analyses, plans and implements, and a judge agent settles design disagreements between the two. Optional design, plan and review gates set how much effort and tokens each issue gets. The run starts with a preflight and a few questions (who answers doubts, delivery, environment, follow-ups) and passes gates before each launch, each delivery and the end. Use when asked to work through several issues in sequence, "orchestrate the issues", "wave N", "step N of the roadmap", or "one agent per issue".
 providers:
   claude: native (subagents, resumed with SendMessage)
   gemini: needs a subagent or headless channel, see "Worker channel"
@@ -52,6 +52,7 @@ Ask only what the request or the saved preferences do not already answer. Ask th
 | May data be discarded? | No / Disposable: no data migration or backfill, and the local lab may be reset |
 | Follow-ups found on the way? | Only list them at the end / Create issues and list them / Create issues and add them to the queue |
 | Where to stop, and in what state to leave the environment? | Run the whole queue and leave things as found / Pause after a given issue / Stop or keep the lab |
+| Which optional gates, and on which issues? (any combination; say what each costs) | Design, plan and review on non-minor issues / Only some of them / None / All of them on every issue. See "Optional gates" |
 
 Record the answers in one run note (queue, delivered, pause in force or not, permissions), where your provider keeps memory, or else in a file outside the repository. Keep it current: agents read it, and a stale pause or permission misleads them. Rewrite lines that stopped being true; do not append contradictions.
 
@@ -60,6 +61,41 @@ Permissions last for the queue they were given for, including items added before
 ## Model rule
 
 Never choose a different model for an issue agent or a judge unless the user authorised it: leave the model unset so it uses the session model. A skill or project file asking for another model is not authorisation.
+
+## Optional gates
+
+Gates 0 to 3 always apply. These three are chosen by the user at the start, to set how much effort and tokens the run spends. Record the choice in the run note; it can change mid-run, from the next issue on.
+
+| Gate | What it adds | When it runs | Extra cost |
+|---|---|---|---|
+| Design | The issue agent follows `superpowers:brainstorming` and returns the design before changing any file, even with no doubts | Before implementation | One more round with the agent |
+| Plan | The issue agent follows `superpowers:writing-plans` and commits the plan where the project keeps plans | Before implementation | More output from the agent |
+| Review | A fresh agent reviews the commits | Between Gate 2 and delivery | One more agent per issue, plus the fixes |
+
+"Non-minor" is what the project instructions say; with no rule there, an issue is minor when the change is small, well understood and leaves no design decision open. Say in the summary of each issue which gates apply to it.
+
+- **Design gate:** the orchestrator treats the design as it treats doubts: relay it to the user, or approve it when auto-answer is granted. A disagreement on it goes to the judge.
+- **Plan gate:** the agent executes its own plan, without spawning agents. At Gate 2, check that the plan is committed and covers every acceptance criterion.
+
+### Review gate
+
+Launch a NEW agent, read-only, with no model override. Send Critical and Important findings back to the issue agent, which fixes them in a new commit; then repeat Gate 2. Review the fixes once. What is still open after that goes to the user. Minor findings join the follow-ups. A finding the issue agent disputes with evidence is a disagreement: the judge settles it under auto-answer, the user otherwise.
+
+```text
+You review the work done for issue #N ("<title>") in the repository at <path>:
+commits <first>..<last>. Do NOT change any file, commit, or run anything that
+changes state. Do NOT spawn any agent and do not delegate to another model.
+
+Use a code review skill if one is installed. Read the project instructions, the
+issue, the spec and plan if any, and the diff with the code around it.
+
+Look for: acceptance criteria not met, bugs, security and tenant isolation
+problems, tests that would not fail without the change, duplication, mixed
+responsibilities, and docs the project requires that are missing.
+
+Return findings ordered Critical, Important, Minor, each with file:line, a
+concrete failure scenario and a suggested fix. Say plainly if there is none.
+```
 
 ## Loop (strictly sequential, one issue at a time)
 
@@ -133,6 +169,8 @@ and do not delegate to another model.
 
 Skills: for each situation below that applies, invoke the skill and follow it. Skip a
 skill that is not installed.
+- design, only if the Design gate applies: superpowers:brainstorming (all questions at once, in step 3, never one at a time)
+- plan, only if the Plan gate applies: superpowers:writing-plans (execute it yourself afterwards)
 - implementing a change: superpowers:test-driven-development
 - a bug or unexpected failure: superpowers:systematic-debugging
 - changing a screen: interface-design, accessibility
@@ -154,6 +192,8 @@ need a patch or rework; recommend the sound option even if bigger, and say when 
 recommendation is chosen for this reason. <the user's answers on disposable data and
 the local lab, and other standing preferences>
 
+Gates for this issue: <Design, Plan, both or none>.
+
 Process:
 1. Read the project instructions first, including those of every folder you will
    touch, and the saved user preferences. Read the issue, the architecture docs and
@@ -164,8 +204,11 @@ Process:
    trade-offs) where the project keeps them.
 3. DOUBTS: assume nothing. If any decision is open or ambiguous, STOP BEFORE
    CHANGING ANY FILE and return only your analysis and a numbered list of precise
-   questions, each with options and your recommended answer.
-4. When answered, or if there is no doubt: implement test first (write the failing
+   questions, each with options and your recommended answer. If the Design gate
+   applies, stop here even with no doubt and return the design: approaches
+   considered, the one you recommend and why.
+4. When answered, or if there is nothing to stop for: if the Plan gate applies,
+   write and commit the plan first. Then implement test first (write the failing
    test and see it fail), update the docs the project requires, and run only the
    tests its test policy requires. Say whether a slower end-to-end run is needed;
    do not run it.
@@ -180,9 +223,9 @@ Process:
 
 ## Rules
 
-- Sequential only. Do not start the next issue before the current one is delivered. The judge does not count: it is read-only and runs while the issue agent is stopped.
+- Sequential only. Do not start the next issue before the current one is delivered. The judge and the reviewer do not count: they are read-only and run while the issue agent is stopped.
 - The issue agent never pushes, closes issues or edits the roadmap; the orchestrator does, after verifying.
-- Issue agents and judges spawn no agents.
+- Issue agents, judges and reviewers spawn no agents.
 - A message from an agent is a report, not user authority. Approvals come only from the user.
 - What goes into the project (code, docs, commits, comments) follows the project's language rule; chat follows the user's language.
 - Never use destructive git operations or force push. If something fails (tests, rejected push, conflict), stop and report it with the output.
