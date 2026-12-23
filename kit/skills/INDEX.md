@@ -117,6 +117,7 @@ All available skills in this kit, organized by category.
 |---|---|
 | `/user-story-writer` | Guide a brainstorming dialogue to write a User Story with Given/When/Then acceptance criteria |
 | `/issue-writer` | Create context-rich GitHub/GitLab issues with enough information for AI agents to implement independently |
+| `/issue-orchestrator` | Work through a list of issues one at a time, with one agent per issue and every doubt sent to the user |
 
 ---
 
@@ -141,6 +142,7 @@ All available skills in this kit, organized by category.
 - **Service contracts?** → `/eng-contract-testing`
 - **Writing an alert runbook?** → `/eng-runbook`
 - **Creating a GitHub/GitLab issue for an AI agent?** → `/issue-writer`
+- **Several issues to implement in sequence?** → `/issue-orchestrator`
 - **Large files or many files to read, or boilerplate to generate?** → `/model-delegate`
 - **LLM prompt?** → `/ai-prompt-design`
 - **LLM quality / evals?** → `/ai-evaluation`
