@@ -45,7 +45,7 @@ function Detect-Providers {
 function Install-Claude {
     param([string]$SkillName, [string]$Scope)
     $skillDir = Join-Path $SkillsDir $SkillName
-    $src  = Join-Path $skillDir 'skill.md'
+    $src  = Join-Path $skillDir 'SKILL.md'
     $base = if ($Scope -eq 'global') { Join-Path $HOME '.claude' }
             else                     { Join-Path (Get-Location) '.claude' }
 
@@ -55,16 +55,14 @@ function Install-Claude {
     Copy-Item -Path $src -Destination $cmdDest -Force
     Write-Host "  [OK] Installed to $cmdDest"
 
-    # skills/ → Claude Code requires the exact name SKILL.md
+    # skills/ → Claude Code requires the exact name SKILL.md (case-sensitive)
     $skillDestDir = Join-Path $base "skills\$SkillName"
     New-Item -ItemType Directory -Path $skillDestDir -Force | Out-Null
-    # remove first so case-insensitive filesystems take the new casing
-    Remove-Item -Path (Join-Path $skillDestDir 'skill.md') -Force -ErrorAction SilentlyContinue
     Copy-Item -Path $src -Destination (Join-Path $skillDestDir 'SKILL.md') -Force
     Write-Host "  [OK] Installed to $skillDestDir\SKILL.md"
 
     # copy any bundled resources (e.g. references/, scripts/) alongside SKILL.md
-    Get-ChildItem -Path $skillDir -Exclude 'skill.md' | ForEach-Object {
+    Get-ChildItem -Path $skillDir -Exclude 'SKILL.md' | ForEach-Object {
         Copy-Item -Path $_.FullName -Destination $skillDestDir -Recurse -Force
     }
 }
@@ -81,7 +79,7 @@ function Install-Gemini {
     Write-Host "  Manual step required for Gemini CLI:"
     Write-Host "  Reference the skill in your GEMINI.md:"
     Write-Host ""
-    Write-Host "    @$dest\skill.md"
+    Write-Host "    @$dest\SKILL.md"
     Write-Host ""
     Write-Host "  See kit/references/gemini.md for details."
 }

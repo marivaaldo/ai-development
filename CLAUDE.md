@@ -37,7 +37,7 @@ packs and restores only what its `ALLOW` list names: a new file of a tool is add
 
 ```
 kit/
-  skills/<name>/skill.md    # Provider-agnostic skill definition (frontmatter + instructions)
+  skills/<name>/SKILL.md    # Provider-agnostic skill definition (frontmatter + instructions)
   fragments/<name>.<provider>.md  # Snippets appended to project config files (CLAUDE.md, GEMINI.md, etc.)
   references/<provider>.md  # Per-provider installation instructions
   templates/                # ADR and spec markdown templates
@@ -46,7 +46,7 @@ kit/
 
 ### How install.sh places skills
 
-For **Claude**: copies `skill.md` to both `~/.claude/commands/<name>.md` (native slash command) and `~/.claude/skills/<name>/skill.md` (superpowers Skill tool discovery). Project scope uses `.claude/` instead of `~/.claude/`.
+For **Claude**: copies `SKILL.md` to both `~/.claude/commands/<name>.md` (native slash command) and `~/.claude/skills/<name>/SKILL.md` (superpowers Skill tool discovery). Project scope uses `.claude/` instead of `~/.claude/`.
 
 For **Gemini/Codex/Windsurf**: copies the skill directory into the provider's skills folder and prints manual steps for registering it in `GEMINI.md` / plugin config.
 
@@ -60,7 +60,7 @@ For **Gemini/Codex/Windsurf**: copies the skill directory into the provider's sk
 
 ## Skill format
 
-Each skill lives in `kit/skills/<name>/skill.md` with YAML frontmatter:
+Each skill lives in `kit/skills/<name>/SKILL.md` with YAML frontmatter:
 
 ```yaml
 ---
@@ -86,6 +86,6 @@ All content in this repository must be written in English: skill files, fragment
 
 ## Adding a new skill
 
-1. Create `kit/skills/<name>/skill.md` with frontmatter and instructions.
+1. Create `kit/skills/<name>/SKILL.md` with frontmatter and instructions.
 2. Optionally add `kit/fragments/<name>.<provider>.md` for each provider that needs a project-config snippet.
 3. `install.sh` picks it up automatically via `find kit/skills -mindepth 1 -maxdepth 1 -type d`.

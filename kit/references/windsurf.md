@@ -16,7 +16,7 @@ Skills, workflows (commands), and other configuration live inside these director
 Place skill files at:
 
 ```
-.windsurf/skills/<skill-name>/skill.md
+.windsurf/skills/<skill-name>/SKILL.md
 ```
 
 Use the install script to do this automatically:
@@ -30,7 +30,7 @@ Use the install script to do this automatically:
 Place skill files at:
 
 ```
-~/.codeium/windsurf/skills/<skill-name>/skill.md
+~/.codeium/windsurf/skills/<skill-name>/SKILL.md
 ```
 
 Pass `--scope global` to the install script:
@@ -58,7 +58,7 @@ Windsurf uses **workflows** instead of slash commands. Place workflow files at:
 
 ## Notes
 
-- Skill content is provider-agnostic; no changes to `skill.md` are needed
+- Skill content is provider-agnostic; no changes to `SKILL.md` are needed
 
 ## Delegation (`model-delegate`)
 
@@ -66,7 +66,7 @@ Worker: no subagent or headless channel is assumed, so `channel: none` is the de
 
 ### Enforcement hook
 
-The guard is `scripts/delegate-guard.sh`, installed next to `skill.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
+The guard is `scripts/delegate-guard.sh`, installed next to `SKILL.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
 
 Windsurf hooks are keyed by event name; exit code 2 from a `pre_*` hook blocks the action. Add to your Windsurf hooks file (user-level and workspace-level locations are both supported; **confirm the exact path in the Windsurf hooks docs**):
 

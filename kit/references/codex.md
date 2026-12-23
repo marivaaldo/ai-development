@@ -26,7 +26,7 @@ Worker: no subagent channel is assumed. Use `channel: headless` with the CLI in 
 
 ### Enforcement hook
 
-The guard is `scripts/delegate-guard.sh`, installed next to `skill.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
+The guard is `scripts/delegate-guard.sh`, installed next to `SKILL.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
 
 Codex reads files through shell commands, so only the shell tool needs the guard. Add to `~/.codex/config.toml` (global) or `<repo>/.codex/config.toml` (project):
 

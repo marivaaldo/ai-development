@@ -7,7 +7,7 @@ The installer copies each skill to two locations:
 | Path | How it works |
 |------|-------------|
 | `~/.claude/commands/<name>.md` | Native slash command (`/<name>`), no plugin needed |
-| `~/.claude/skills/<name>/skill.md` | Discovered by superpowers `Skill` tool |
+| `~/.claude/skills/<name>/SKILL.md` | Discovered by superpowers `Skill` tool |
 
 For project-local install, replace `~/` with the project root.
 
@@ -32,7 +32,7 @@ Worker: native subagents with per-agent model selection (`channel: subagent`, `w
 
 ### Enforcement hook
 
-The guard is `scripts/delegate-guard.sh`, installed next to `skill.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
+The guard is `scripts/delegate-guard.sh`, installed next to `SKILL.md` (on Windows, `scripts/delegate-guard.ps1`). Hook registration is manual: the installer never edits harness settings.
 
 Add to `~/.claude/settings.json` (global) or `.claude/settings.json` (project):
 

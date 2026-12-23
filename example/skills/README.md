@@ -10,5 +10,5 @@ Follow the pattern in `docs/skills-pattern.md`.
 ```text
 skills/
 └── <skill-name>/
-    └── skill.md
+    └── SKILL.md
 ```

@@ -277,7 +277,7 @@ skills/
 ```text
 skills/
 └── code-review/
-    skill.md
+    SKILL.md
 ```
 
 ---

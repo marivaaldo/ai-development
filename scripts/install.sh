@@ -53,7 +53,7 @@ install_claude() {
   skill_name="$1"
   scope="$2"
   skill_dir="$SKILLS_DIR/$skill_name"
-  skill_src="$skill_dir/skill.md"
+  skill_src="$skill_dir/SKILL.md"
 
   if [ "$scope" = "global" ]; then
     base="$HOME/.claude"
@@ -66,15 +66,13 @@ install_claude() {
   mkdir -p "$(dirname "$cmd_dest")"
   cp "$skill_src" "$cmd_dest"
 
-  # skills/ → Claude Code requires the exact name SKILL.md
+  # skills/ → Claude Code requires the exact name SKILL.md (case-sensitive)
   skill_dest_dir="$base/skills/$skill_name"
   mkdir -p "$skill_dest_dir"
-  # remove first so case-insensitive filesystems take the new casing
-  rm -f "$skill_dest_dir/skill.md"
   cp "$skill_src" "$skill_dest_dir/SKILL.md"
 
   # copy any bundled resources (e.g. references/, scripts/) alongside SKILL.md
-  find "$skill_dir" -mindepth 1 -maxdepth 1 ! -name 'skill.md' -exec cp -r {} "$skill_dest_dir/" \;
+  find "$skill_dir" -mindepth 1 -maxdepth 1 ! -name 'SKILL.md' -exec cp -r {} "$skill_dest_dir/" \;
 
   echo "  ✓ Installed to $cmd_dest" >&2
   echo "  ✓ Installed to $skill_dest_dir/SKILL.md" >&2
@@ -98,7 +96,7 @@ install_gemini() {
   echo "  Manual step required for Gemini CLI:" >&2
   echo "  Reference the skill in your GEMINI.md:" >&2
   echo "" >&2
-  echo "    @$dest/skill.md" >&2
+  echo "    @$dest/SKILL.md" >&2
   echo "" >&2
   echo "  See kit/references/gemini.md for details." >&2
 }

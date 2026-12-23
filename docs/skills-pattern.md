@@ -7,7 +7,7 @@ across Claude Code, Gemini CLI, Codex, and Copilot CLI.
 
 ```text
 kit/skills/<name>/
-└── skill.md
+└── SKILL.md
 ```
 
 ## Frontmatter
